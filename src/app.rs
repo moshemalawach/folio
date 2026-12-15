@@ -1400,6 +1400,7 @@ pub struct FolioApp {
     ui_language: Option<Lang>,
     /// Full Page View (F11): only the page, the header strip and the ribbon's tabs show.
     full_page: bool,
+    print_geometry_scale: crate::export::GeometryPrintScale,
     /// The ribbon's tab, layout and display options.
     ribbon: ribbon::RibbonState,
     /// The navigation pane's and page list's widths last frame (0 when hidden), for the
@@ -1578,6 +1579,7 @@ impl FolioApp {
             appearance,
             ui_language,
             full_page: false,
+            print_geometry_scale: crate::export::GeometryPrintScale::default(),
             ribbon,
             nav_width: 0.0,
             page_list_width: 0.0,
@@ -2551,11 +2553,26 @@ impl FolioApp {
         } else {
             PAGE_LIST_WIDTH
         };
+        let geometry_drawer = if self.canvas.geometry.drawer_open
+            && self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.canvas.items.iter().any(|item| item.kind.is_geometry()))
+        {
+            if width < 1120.0 {
+                170.0
+            } else {
+                300.0
+            }
+        } else {
+            0.0
+        };
         let page = |library: bool, pages: bool| {
             width
                 - if library { nav } else { 0.0 }
                 - if pages { list } else { 0.0 }
                 - TASKPANE_WIDTH
+                - geometry_drawer
                 - 16.0
         };
         if fold.hid_pages && page(self.show_library, true) >= MIN_PAGE_WIDTH {
@@ -4346,7 +4363,11 @@ impl FolioApp {
             EditorAction::PrintPage => {
                 let _ = self.flush_save();
                 if let Some(page) = self.page.as_ref() {
-                    match export::print_page(page, &self.library) {
+                    match export::print_page_with_scale(
+                        page,
+                        &self.library,
+                        self.print_geometry_scale,
+                    ) {
                         Ok(_) => self.toast(t!("toast-print-opened")),
                         Err(error) => self.error(t!("error-print-view", error = error.to_string())),
                     }
@@ -4877,13 +4898,23 @@ impl FolioApp {
             self.dialog = Some(Dialog::Settings);
             return true;
         }
-        // Esc leaves Full Page View; an open menu takes it first.
-        if self.full_page
-            && !egui::Popup::is_any_open(ctx)
-            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.set_full_page(false);
-            return true;
+        // Esc leaves geometry editing before it leaves Full Page View; an open menu
+        // takes it first.
+        if self.full_page && !egui::Popup::is_any_open(ctx) {
+            let in_geometry = self.canvas.geometry.editing.is_some()
+                || !self.canvas.geometry.pending.is_empty()
+                || !self.canvas.geometry.pending_objects.is_empty()
+                || self.canvas.geometry.active_object.is_some()
+                || self.canvas.geometry.tool != crate::geometry::GeometryTool::Select;
+            if in_geometry {
+                if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                    crate::geometry::handle_escape(&mut self.canvas);
+                    return true;
+                }
+            } else if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.set_full_page(false);
+                return true;
+            }
         }
         false
     }
@@ -4898,6 +4929,9 @@ impl FolioApp {
         // A menu open as the frame begins takes Esc for itself (see below).
         let menu_was_open = egui::Popup::is_any_open(&ctx);
         self.handle_global_keys(&ctx);
+        if self.canvas.geometry.tick_animation(now) {
+            ctx.request_repaint();
+        }
         self.tick_save(now);
         self.tick_spelling(&ctx);
         self.tick_recording(&ctx, now);
@@ -4987,6 +5021,44 @@ impl FolioApp {
                                 }
                             });
                     });
+            }
+            // The dedicated Geometry drawer sits beside the page and can coexist with
+            // the task pane; it is not a task pane and is not evicted by one.
+            let has_geometry = self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.canvas.items.iter().any(|item| item.kind.is_geometry()));
+            if self.canvas.geometry.drawer_open && has_geometry && !self.full_page {
+                let mut page = self.page.take();
+                let canvas = &mut self.canvas;
+                let mut geometry_changed = false;
+                if let Some(page) = page.as_mut() {
+                    let shrink = root.max_rect().width() < 1120.0;
+                    let panel = egui::Panel::right("folio-geometry-drawer")
+                        .default_size(if shrink { 170.0 } else { 300.0 })
+                        .size_range(150.0..=420.0)
+                        .resizable(true)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin {
+                            left: 0,
+                            right: 8,
+                            top: 0,
+                            bottom: 8,
+                        }));
+                    panel.show(root, |ui| {
+                        widgets::card(t)
+                            .inner_margin(Margin::symmetric(10, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_size(ui.available_size());
+                                geometry_changed =
+                                    crate::geometry::drawer(ui, t, page, canvas, now);
+                            });
+                    });
+                }
+                self.page = page;
+                if geometry_changed {
+                    self.mark_dirty(now);
+                }
             }
             // View › Tabs Layout › Horizontal Tabs: the sections run as tabs over the page,
             // and the notebooks show as a pane only when pinned (D11).
@@ -5078,6 +5150,52 @@ impl FolioApp {
                 .show(root, |ui| {
                     self.page_card(ui, &ctx, t, now);
                 });
+            if self.full_page
+                && self.page.as_ref().is_some_and(|page| {
+                    page.canvas.items.iter().any(|item| item.kind.is_geometry())
+                })
+            {
+                if self.canvas.geometry.drawer_open {
+                    let mut page = self.page.take();
+                    let canvas = &mut self.canvas;
+                    let mut geometry_changed = false;
+                    if let Some(page) = page.as_mut() {
+                        egui::Area::new(egui::Id::unique("folio-geometry-overlay"))
+                            .order(egui::Order::Foreground)
+                            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 58.0))
+                            .show(&ctx, |ui| {
+                                ui.set_width(310.0);
+                                widgets::card(t)
+                                    .inner_margin(Margin::symmetric(10, 10))
+                                    .show(ui, |ui| {
+                                        geometry_changed =
+                                            crate::geometry::drawer(ui, t, page, canvas, now);
+                                    });
+                            });
+                    }
+                    self.page = page;
+                    if geometry_changed {
+                        self.mark_dirty(now);
+                    }
+                } else if self.canvas.geometry.editing.is_some() {
+                    let reopened = egui::Area::new(egui::Id::unique("folio-geometry-reopen"))
+                        .order(egui::Order::Foreground)
+                        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 58.0))
+                        .show(&ctx, |ui| {
+                            widgets::primary_button(
+                                ui,
+                                Some(icons::SHAPES),
+                                &t!("geometry-drawer-open"),
+                                t,
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    if reopened {
+                        self.canvas.geometry.drawer_open = true;
+                    }
+                }
+            }
             // A pick in the text menu's mini toolbar runs as its ribbon twin does.
             if let Some(cmd) = self.editor.menu_cmd.take() {
                 self.run_cmd(Cmd::Text(cmd), &ctx, now);
@@ -5520,6 +5638,18 @@ impl FolioApp {
         backstage_heading(ui, &BackstagePage::Print.label(), t);
         let width = ui.available_width().min(BACKSTAGE_COLUMN);
         let open = self.page.is_some();
+        let fixed_geometry = self
+            .page
+            .as_ref()
+            .is_some_and(export::page_has_fixed_geometry);
+        let has_geometry = self.page.as_ref().is_some_and(export::page_has_geometry);
+        let mut choice = self.print_geometry_scale;
+        if has_geometry
+            && !fixed_geometry
+            && !matches!(choice, export::GeometryPrintScale::FitToPage)
+        {
+            choice = export::GeometryPrintScale::FitToPage;
+        }
         let mut print = false;
         ui.scope(|ui| {
             ui.set_max_width(width);
@@ -5528,6 +5658,72 @@ impl FolioApp {
                     .font(theme::ui(13.0))
                     .color(t.ink),
             );
+            if fixed_geometry || has_geometry {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(t!("app-print-geometry-scale"))
+                        .font(theme::ui(12.5))
+                        .color(t.ink),
+                );
+                if fixed_geometry {
+                    if ui
+                        .radio(
+                            matches!(choice, export::GeometryPrintScale::ActualSize),
+                            t!("app-print-geometry-scale-actual"),
+                        )
+                        .clicked()
+                    {
+                        choice = export::GeometryPrintScale::ActualSize;
+                    }
+                    if ui
+                        .radio(
+                            matches!(choice, export::GeometryPrintScale::TileAtActualSize),
+                            t!("app-print-geometry-scale-tile"),
+                        )
+                        .clicked()
+                    {
+                        choice = export::GeometryPrintScale::TileAtActualSize;
+                    }
+                }
+                if ui
+                    .radio(
+                        matches!(choice, export::GeometryPrintScale::FitToPage),
+                        t!("app-print-geometry-scale-fit"),
+                    )
+                    .clicked()
+                {
+                    choice = export::GeometryPrintScale::FitToPage;
+                }
+                if fixed_geometry {
+                    let mut percent = match choice {
+                        export::GeometryPrintScale::Scale(factor) => factor * 100.0,
+                        _ => 50.0,
+                    };
+                    if ui
+                        .radio(
+                            matches!(choice, export::GeometryPrintScale::Scale(_)),
+                            t!("app-print-geometry-scale-custom"),
+                        )
+                        .clicked()
+                    {
+                        choice = export::GeometryPrintScale::Scale(percent / 100.0);
+                    }
+                    let enabled = matches!(choice, export::GeometryPrintScale::Scale(_));
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::DragValue::new(&mut percent)
+                                .range(10.0..=400.0)
+                                .suffix(" %")
+                                .speed(1.0),
+                        )
+                        .on_hover_text(t!("app-print-geometry-scale-percent"))
+                        .changed()
+                    {
+                        choice = export::GeometryPrintScale::Scale(percent / 100.0);
+                    }
+                }
+            }
             ui.add_space(16.0);
             if !open {
                 ui.label(
@@ -5544,6 +5740,7 @@ impl FolioApp {
                 .inner
                 .clicked();
         });
+        self.print_geometry_scale = choice;
         if print {
             self.editor_action(EditorAction::PrintPage);
             self.close_backstage();
@@ -7177,11 +7374,19 @@ impl FolioApp {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (index, version) in pane.versions.iter().enumerate() {
-                        let label = format!(
-                            "{} · {}",
-                            util::relative_time(version.saved_at),
-                            t!("common-word-count", count = version.word_count)
-                        );
+                        let label = if version.summary.is_empty() {
+                            format!(
+                                "{} · {}",
+                                util::relative_time(version.saved_at),
+                                t!("common-word-count", count = version.word_count)
+                            )
+                        } else {
+                            format!(
+                                "{} · {}",
+                                util::relative_time(version.saved_at),
+                                version.summary
+                            )
+                        };
                         let current = index == pane.selected;
                         let width = ui.available_width();
                         let row =
@@ -7251,15 +7456,22 @@ impl FolioApp {
                 .max_height(240.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let (text, font, color) = if version.plain_text.trim().is_empty() {
-                        (t!("app-version-no-text"), theme::ui(12.0), t.faint)
-                    } else {
-                        (
-                            crate::math::readable_text(&version.plain_text),
-                            theme::body(13.0),
-                            t.muted,
-                        )
-                    };
+                    let (text, font, color) =
+                        if version.plain_text.trim().is_empty() && !version.summary.is_empty() {
+                            (
+                                Cow::Owned(version.summary.clone()),
+                                theme::ui(12.5),
+                                t.muted,
+                            )
+                        } else if version.plain_text.trim().is_empty() {
+                            (t!("app-version-no-text"), theme::ui(12.0), t.faint)
+                        } else {
+                            (
+                                crate::math::readable_text(&version.plain_text),
+                                theme::body(13.0),
+                                t.muted,
+                            )
+                        };
                     ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).wrap());
                 });
             ui.add_space(10.0);
@@ -10723,6 +10935,8 @@ impl RibbonHost for ShellHost<'_> {
             Cmd::Attachment
             | Cmd::RecordAudio
             | Cmd::Timeline
+            | Cmd::Geometry
+            | Cmd::Graph
             | Cmd::Equation
             | Cmd::ReadyEquation(_)
             | Cmd::Date

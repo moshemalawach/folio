@@ -10,6 +10,7 @@ mod db;
 mod editor;
 mod export;
 mod find;
+mod geometry;
 mod i18n;
 mod icons;
 mod images;

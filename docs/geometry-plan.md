@@ -1,6 +1,6 @@
 # Native geometry constructions in Folio
 
-Status: proposed implementation plan.
+Status: implemented on the `geometry` branch (M0–M3).
 
 ## Goal
 

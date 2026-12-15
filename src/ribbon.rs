@@ -206,6 +206,8 @@ pub enum Cmd {
     Attachment,
     RecordAudio,
     Timeline,
+    Geometry,
+    Graph,
     Equation,
     /// Insert › Equation ▾: one of `math::READY_EQUATIONS`, by index.
     ReadyEquation(u8),
@@ -3156,12 +3158,26 @@ fn insert_groups() -> Vec<Group> {
             t!("ribbon-group-images"),
             icons::IMAGE,
             7,
-            vec![large(
-                icons::IMAGE,
-                t!("ribbon-picture"),
-                Cmd::Picture,
-                t!("ribbon-picture-tip"),
-            )],
+            vec![
+                large(
+                    icons::IMAGE,
+                    t!("ribbon-picture"),
+                    Cmd::Picture,
+                    t!("ribbon-picture-tip"),
+                ),
+                large(
+                    icons::SHAPES,
+                    t!("ribbon-geometry"),
+                    Cmd::Geometry,
+                    t!("ribbon-geometry-tip"),
+                ),
+                large(
+                    icons::MATH_OPERATIONS,
+                    t!("ribbon-graph"),
+                    Cmd::Graph,
+                    t!("ribbon-graph-tip"),
+                ),
+            ],
         ),
         group(
             "links",

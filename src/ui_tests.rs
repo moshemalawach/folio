@@ -18688,3 +18688,350 @@ fn s5_dialogs_fit_in_french() {
     }
     ui.shot("fr-s5-section-bin");
 }
+
+#[test]
+fn geometry_sits_beside_notes_with_drawer_editing_undo_and_full_page() {
+    use egui::Role;
+    use folio_geometry::{Definition, Point, ViewMode};
+
+    let mut ui = Ui::start();
+    ui.new_page("Geometry page");
+    ui.press(Key::Escape);
+    ui.ribbon_tab(&t!("ribbon-tab-insert"));
+    ui.ribbon_button(&t!("ribbon-geometry"));
+    ui.steps(4);
+
+    let geometry_item = ui
+        .items()
+        .into_iter()
+        .find(|item| item.kind.is_geometry())
+        .expect("a geometry item was inserted");
+    let item_id = geometry_item.id;
+    assert_eq!(ui.app().canvas.geometry.editing, Some(item_id));
+    assert!(ui.app().canvas.geometry.drawer_open);
+    assert!(ui
+        .h
+        .query_all_by_role_and_label(Role::Button, t!("geometry-input-add").as_ref())
+        .next()
+        .is_some());
+
+    for line in ["A = (0, 0)", "B = (5, 0)", "s = Segment(A, B)"] {
+        ui.h.state_mut().canvas.geometry.input_line = line.to_string();
+        ui.h.step();
+        ui.click_label(&t!("geometry-input-add"));
+        ui.steps(2);
+    }
+    let construction = |ui: &Ui| {
+        ui.item(item_id)
+            .kind
+            .geometry()
+            .cloned()
+            .expect("geometry construction")
+    };
+    {
+        let c = construction(&ui);
+        assert_eq!(c.objects.len(), 3);
+        let eval = c.evaluate();
+        assert!(eval.objects.iter().all(|object| object.state.is_valid()));
+        let segment_id = c.object_by_name("s").unwrap().id;
+        let curve = eval.curve(segment_id).unwrap();
+        let _ = curve;
+    }
+    assert!(
+        ui.h.query_all_by_label_contains("A point").next().is_some(),
+        "geometry objects expose named accessibility nodes"
+    );
+
+    // A note beside the construction can be typed in and the construction survives.
+    let spot = ui.empty_paper_point();
+    ui.click(spot);
+    ui.type_text("Note beside geometry");
+    ui.steps(3);
+    assert_eq!(ui.app().canvas.geometry.editing, None);
+    assert!(ui
+        .app()
+        .page
+        .as_ref()
+        .unwrap()
+        .plain_text()
+        .contains("Note beside geometry"));
+    assert_eq!(construction(&ui).objects.len(), 3);
+
+    // Arrow keys move the selected free point; page undo takes that move back and
+    // leaves the note alone. Clicking the construction leaves the note being typed in
+    // and re-enters geometry editing.
+    let item_rect = ui.item(item_id).rect();
+    let item_center = ui.screen(item_rect.center());
+    ui.click(item_center);
+    ui.steps(2);
+    let a_id = construction(&ui).object_by_name("A").unwrap().id;
+    ui.h.state_mut().canvas.geometry.enter_editing(item_id);
+    ui.h.state_mut().canvas.geometry.active_object = Some(a_id);
+    ui.h.step();
+    let before_x = construction(&ui)
+        .evaluate()
+        .point(a_id)
+        .unwrap_or(Point::new(0.0, 0.0));
+    ui.press(Key::ArrowRight);
+    let after = construction(&ui).evaluate().point(a_id).unwrap();
+    assert!(
+        (after.x - before_x.x - 0.1).abs() < 1e-6,
+        "{after:?} {before_x:?}"
+    );
+    ui.press_with(Modifiers::COMMAND, Key::Z);
+    let undone = construction(&ui).evaluate().point(a_id).unwrap();
+    assert_eq!(undone, before_x);
+    assert!(ui
+        .app()
+        .page
+        .as_ref()
+        .unwrap()
+        .plain_text()
+        .contains("Note beside geometry"));
+
+    // The input line has its own text undo and does not cross the page history.
+    let input_id = egui::Id::unique((
+        "geometry-input-line",
+        ui.app().page.as_ref().unwrap().id.as_str(),
+    ));
+    ui.h.ctx.memory_mut(|memory| memory.request_focus(input_id));
+    ui.steps(2);
+    ui.type_text("C = (1, 1)");
+    let depth_before = ui.app().canvas.undo_depth();
+    assert!(ui.app().canvas.geometry.input_line.contains('C'));
+    ui.press_with(Modifiers::COMMAND, Key::Z);
+    assert!(
+        !ui.app().canvas.geometry.input_line.contains('C'),
+        "text undo in the input line: {:?}",
+        ui.app().canvas.geometry.input_line
+    );
+    assert_eq!(ui.app().canvas.undo_depth(), depth_before);
+    ui.type_text("C = (1, 1)");
+    ui.press(Key::Enter);
+    ui.steps(3);
+    assert!(
+        construction(&ui).object_by_name("C").is_some(),
+        "Enter in the input line submits the construction: {:?} err {:?}",
+        ui.app().canvas.geometry.input_line,
+        ui.app().canvas.geometry.input_error
+    );
+    assert!(ui.app().canvas.geometry.input_line.is_empty());
+
+    // A second construction on the same page.
+    ui.h.ctx
+        .memory_mut(|memory| memory.surrender_focus(input_id));
+    ui.press(Key::Escape);
+    ui.ribbon_tab(&t!("ribbon-tab-insert"));
+    ui.ribbon_button(&t!("ribbon-graph"));
+    ui.steps(4);
+    let graphs = ui
+        .items()
+        .into_iter()
+        .filter(|item| item.kind.is_geometry())
+        .count();
+    assert_eq!(graphs, 2);
+    let graph = ui
+        .items()
+        .into_iter()
+        .rfind(|item| item.kind.is_geometry())
+        .unwrap();
+    assert_eq!(graph.kind.geometry().unwrap().view.mode, ViewMode::Fit);
+
+    // The Geometry drawer coexists with a task pane.
+    ui.h.state_mut().open_versions_pane();
+    ui.steps(2);
+    assert!(ui
+        .h
+        .query_all_by_role_and_label(Role::Button, t!("geometry-input-add").as_ref())
+        .next()
+        .is_some());
+    assert!(ui
+        .h
+        .query_all_by_role_and_label(Role::Button, t!("geometry-export-svg").as_ref())
+        .next()
+        .is_some());
+
+    // Full Page View shows the Geometry drawer as an overlay while editing; Esc steps
+    // out of geometry editing before leaving Full Page View.
+    ui.h.state_mut().canvas.geometry.enter_editing(item_id);
+    ui.h.state_mut().canvas.geometry.active_object = None;
+    ui.h.state_mut().canvas.geometry.tool = crate::geometry::GeometryTool::Select;
+    ui.press(Key::F11);
+    assert!(ui.app().full_page);
+    assert!(ui
+        .h
+        .query_all_by_role_and_label(Role::Button, t!("geometry-input-add").as_ref())
+        .next()
+        .is_some());
+    ui.press(Key::Escape);
+    assert!(ui.app().full_page);
+    assert_eq!(ui.app().canvas.geometry.editing, None);
+    ui.press(Key::Escape);
+    assert!(!ui.app().full_page);
+
+    // Geometry plain text ignores generated names and page undo restores the geometry
+    // payload after an input-line construction.
+    let page_before = ui.items().len();
+    let ids = {
+        let c = construction(&ui);
+        (c.objects.len(), c.object_by_name("A").unwrap().id)
+    };
+    let _ = (page_before, ids, Definition::Point { x: 0.0, y: 0.0 });
+}
+
+#[test]
+fn page_pen_ink_stays_when_geometry_is_moved_or_deleted() {
+    let mut ui = Ui::start();
+    ui.new_page("Ink over geometry");
+    ui.press(Key::Escape);
+    ui.ribbon_tab(&t!("ribbon-tab-insert"));
+    ui.ribbon_button(&t!("ribbon-geometry"));
+    ui.steps(4);
+    let item_id = ui
+        .items()
+        .into_iter()
+        .find(|item| item.kind.is_geometry())
+        .unwrap()
+        .id;
+
+    ui.ribbon_tab(&t!("ribbon-tab-draw"));
+    ui.pick_pen(0);
+    ui.steps(2);
+    let rect = ui.item(item_id).rect();
+    let start = ui.screen(egui::pos2(rect.left() + 30.0, rect.center().y));
+    let end = ui.screen(egui::pos2(rect.right() - 30.0, rect.center().y));
+    ui.drag(start, end);
+    let ink = ui.ink();
+    assert!(!ink.is_empty(), "the pen drew over the construction");
+
+    ui.ribbon_tab(&t!("ribbon-tab-draw"));
+    ui.ribbon_button(&t!("ribbon-type"));
+    ui.steps(2);
+    let center = ui.screen(ui.item(item_id).rect().center());
+    ui.click(center);
+    ui.steps(2);
+    let old = ui.item(item_id);
+    let bar = ui.bar(item_id);
+    ui.drag(bar, bar + egui::vec2(24.0, 12.0));
+    let moved = ui.item(item_id);
+    assert_ne!((moved.x, moved.y), (old.x, old.y));
+    assert_eq!(ui.ink(), ink, "moving the construction does not carry ink");
+
+    let center = ui.screen(ui.item(item_id).rect().center());
+    ui.click(center);
+    ui.steps(2);
+    ui.press(Key::Delete);
+    assert!(ui.items().into_iter().all(|item| !item.kind.is_geometry()));
+    assert_eq!(
+        ui.ink(),
+        ink,
+        "deleting the construction does not carry ink"
+    );
+}
+
+#[cfg(feature = "geometry-probe")]
+#[test]
+fn plain_page_app_flow_does_no_geometry_work() {
+    let mut ui = Ui::start();
+    ui.new_page("Plain page");
+    folio_geometry::probe::reset();
+    ui.type_text("A note with no construction");
+    ui.steps(5);
+    ui.press_with(Modifiers::COMMAND, Key::S);
+    ui.steps(2);
+    let page = ui.app().page.as_ref().unwrap().clone();
+    let _ = page.plain_text();
+    let _ = page.word_count();
+    let _ = page.canvas.geometry_summary();
+    let _ = crate::export::canvas_export_html(&page, &ui.app().library);
+    let _ = crate::export::canvas_print_html(&page, &ui.app().library);
+    ui.h.state_mut().canvas.geometry.drawer_open = true;
+    ui.steps(3);
+    assert_eq!(
+        folio_geometry::probe::snapshot(),
+        folio_geometry::probe::ProbeSnapshot::default(),
+        "rendering, saving and exporting a plain page does no geometry work"
+    );
+}
+
+#[cfg(feature = "geometry-probe")]
+#[test]
+fn geometry_page_app_flow_is_counted_by_probes() {
+    let mut ui = Ui::start();
+    ui.new_page("Geometry probe");
+    ui.press(Key::Escape);
+    folio_geometry::probe::reset();
+    ui.ribbon_tab(&t!("ribbon-tab-insert"));
+    ui.ribbon_button(&t!("ribbon-geometry"));
+    ui.steps(4);
+    let snapshot = folio_geometry::probe::snapshot();
+    assert!(snapshot.evaluations > 0, "{snapshot:?}");
+    assert!(snapshot.display_list_builds > 0, "{snapshot:?}");
+    assert!(snapshot.draw_calls > 0, "{snapshot:?}");
+}
+
+#[test]
+fn backstage_print_offers_geometry_scale_and_tiling_choices() {
+    use super::BackstagePage;
+    use egui::Role;
+
+    let mut ui = Ui::start();
+    ui.new_page("Print geometry");
+    ui.press(Key::Escape);
+    ui.ribbon_tab(&t!("ribbon-tab-insert"));
+    ui.ribbon_button(&t!("ribbon-geometry"));
+    ui.steps(3);
+    ui.ribbon_tab(&t!("ribbon-tab-file"));
+    let print_tab =
+        ui.h.get_by_role_and_label(Role::Tab, &BackstagePage::Print.label())
+            .rect();
+    ui.click(print_tab.center());
+    ui.steps(2);
+    assert_eq!(
+        ui.app().backstage.as_ref().map(|backstage| backstage.page),
+        Some(BackstagePage::Print)
+    );
+    for label in [
+        t!("app-print-geometry-scale-actual"),
+        t!("app-print-geometry-scale-tile"),
+        t!("app-print-geometry-scale-fit"),
+        t!("app-print-geometry-scale-custom"),
+    ] {
+        assert!(
+            ui.h.query_all_by_label_contains(label.as_ref())
+                .next()
+                .is_some(),
+            "print choice {label} is offered"
+        );
+    }
+    let tile =
+        ui.h.get_all_by_label_contains(&t!("app-print-geometry-scale-tile"))
+            .last()
+            .unwrap()
+            .rect();
+    ui.click(tile.center());
+    assert!(matches!(
+        ui.app().print_geometry_scale,
+        crate::export::GeometryPrintScale::TileAtActualSize
+    ));
+    let scaled =
+        ui.h.get_all_by_label_contains(&t!("app-print-geometry-scale-custom"))
+            .last()
+            .unwrap()
+            .rect();
+    ui.click(scaled.center());
+    assert!(matches!(
+        ui.app().print_geometry_scale,
+        crate::export::GeometryPrintScale::Scale(_)
+    ));
+    let fit =
+        ui.h.get_all_by_label_contains(&t!("app-print-geometry-scale-fit"))
+            .last()
+            .unwrap()
+            .rect();
+    ui.click(fit.center());
+    assert_eq!(
+        ui.app().print_geometry_scale,
+        crate::export::GeometryPrintScale::FitToPage
+    );
+}

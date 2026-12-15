@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use folio_geometry::Construction as GeometryConstruction;
+
 use crate::i18n::t;
 
 static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
@@ -280,6 +282,10 @@ pub enum CanvasKind {
         #[serde(default = "default_equation_size")]
         size: f32,
     },
+    Geometry {
+        #[serde(default)]
+        construction: Arc<GeometryConstruction>,
+    },
 }
 
 fn default_ink() -> Rgb {
@@ -342,6 +348,7 @@ impl CanvasKind {
             CanvasKind::Timeline { .. } => t!("item-timeline"),
             CanvasKind::Table { .. } => t!("item-table"),
             CanvasKind::Equation { .. } => t!("item-equation"),
+            CanvasKind::Geometry { .. } => t!("item-geometry"),
         }
     }
 
@@ -364,11 +371,30 @@ impl CanvasKind {
             }
             CanvasKind::File { name, .. } => name.clone(),
             CanvasKind::Equation { source, .. } => source.clone(),
+            CanvasKind::Geometry { construction } => construction.plain_text(),
             CanvasKind::Image {
                 printout: Some(printout),
                 ..
             } => printout.text.clone(),
             CanvasKind::Image { .. } | CanvasKind::Audio { .. } => String::new(),
+        }
+    }
+
+    pub fn is_geometry(&self) -> bool {
+        matches!(self, CanvasKind::Geometry { .. })
+    }
+
+    pub fn geometry(&self) -> Option<&GeometryConstruction> {
+        match self {
+            CanvasKind::Geometry { construction } => Some(construction),
+            _ => None,
+        }
+    }
+
+    pub fn geometry_mut(&mut self) -> Option<&mut GeometryConstruction> {
+        match self {
+            CanvasKind::Geometry { construction } => Some(Arc::make_mut(construction)),
+            _ => None,
         }
     }
 
@@ -481,6 +507,7 @@ pub struct PreservedCanvasItem {
 }
 
 impl PreservedCanvasItem {
+    #[allow(dead_code)]
     pub fn raw_json(&self) -> &str {
         &self.raw
     }
@@ -524,6 +551,29 @@ impl CanvasDoc {
     /// JSON. They are not part of `items`, so text, search and ordinary editing ignore them.
     pub fn preserved_items(&self) -> &[PreservedCanvasItem] {
         &self.preserved
+    }
+
+    /// A readable summary when the page holds only geometry constructions: used for
+    /// geometry-only page versions, which have no prose for the versions pane to preview.
+    pub fn geometry_summary(&self) -> Option<String> {
+        if self.items.is_empty()
+            || !self.ink.is_empty()
+            || !self.preserved.is_empty()
+            || self.items.iter().any(|item| !item.kind.is_geometry())
+        {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .items
+            .iter()
+            .filter_map(|item| item.kind.geometry())
+            .map(|construction| construction.summary())
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(t!("app-version-geometry-summary", summary = parts.join("; ")).into_owned())
+        }
     }
 
     pub fn item(&self, id: u64) -> Option<&CanvasItem> {
@@ -609,6 +659,9 @@ impl CanvasDoc {
             if let CanvasKind::Equation { size, .. } = &mut item.kind {
                 *size = finite_or(*size, default_equation_size()).clamp(8.0, 160.0);
             }
+            if let CanvasKind::Geometry { construction } = &mut item.kind {
+                Arc::make_mut(construction).repair();
+            }
             if !item.x.is_finite() {
                 item.x = 0.0;
             }
@@ -622,6 +675,8 @@ impl CanvasDoc {
                 (0.0, 0.0)
             } else if item.doc().is_some() {
                 (80.0, 24.0)
+            } else if item.kind.is_geometry() {
+                (240.0, 180.0)
             } else {
                 (24.0, 24.0)
             };
@@ -739,6 +794,7 @@ fn is_known_canvas_kind(kind: &str) -> bool {
             | "timeline"
             | "table"
             | "equation"
+            | "geometry"
     )
 }
 
@@ -758,9 +814,6 @@ fn json_i32(value: Option<&serde_json::Value>) -> i32 {
 }
 
 fn parse_canvas_item(raw: &str) -> ParsedCanvasItem {
-    if let Ok(item) = serde_json::from_str::<CanvasItem>(raw) {
-        return ParsedCanvasItem::Known(item);
-    }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
         return ParsedCanvasItem::Damaged;
     };
@@ -772,22 +825,56 @@ fn parse_canvas_item(raw: &str) -> ParsedCanvasItem {
         .and_then(serde_json::Value::as_object)
         .and_then(|kind| kind.get("type"))
         .and_then(serde_json::Value::as_str);
-    let Some(kind) = kind.filter(|kind| !is_known_canvas_kind(kind)) else {
-        return ParsedCanvasItem::Damaged;
-    };
-    ParsedCanvasItem::Preserved(PreservedCanvasItem {
-        raw: raw.to_string(),
-        id: object
-            .get("id")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        x: json_f32(object.get("x")),
-        y: json_f32(object.get("y")),
-        width: json_f32(object.get("width")),
-        height: json_f32(object.get("height")),
-        z: json_i32(object.get("z")),
-        kind: kind.to_string(),
-    })
+    let geometry_future = kind == Some("geometry")
+        && !object
+            .get("kind")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|kind| kind.get("construction"))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|construction| construction.get("objects"))
+            .is_some_and(serde_json::Value::is_array);
+    if let Some(kind) = kind.filter(|kind| !is_known_canvas_kind(kind) || geometry_future) {
+        return ParsedCanvasItem::Preserved(PreservedCanvasItem {
+            raw: raw.to_string(),
+            id: object
+                .get("id")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            x: json_f32(object.get("x")),
+            y: json_f32(object.get("y")),
+            width: json_f32(object.get("width")),
+            height: json_f32(object.get("height")),
+            z: json_i32(object.get("z")),
+            kind: kind.to_string(),
+        });
+    }
+    if let Ok(mut item) = serde_json::from_str::<CanvasItem>(raw) {
+        if let CanvasKind::Geometry { construction } = &mut item.kind {
+            #[derive(Deserialize)]
+            struct RawKind<'a> {
+                #[serde(rename = "type")]
+                kind: &'a str,
+                #[serde(borrow)]
+                construction: Option<&'a serde_json::value::RawValue>,
+            }
+            #[derive(Deserialize)]
+            struct RawItem<'a> {
+                #[serde(borrow)]
+                kind: RawKind<'a>,
+            }
+            if let Ok(extracted) = serde_json::from_str::<RawItem>(raw) {
+                if extracted.kind.kind == "geometry" {
+                    if let Some(raw_construction) = extracted.kind.construction {
+                        let (parsed, _) =
+                            GeometryConstruction::from_json_lossy(raw_construction.get());
+                        *construction = Arc::new(parsed);
+                    }
+                }
+            }
+        }
+        return ParsedCanvasItem::Known(item);
+    }
+    ParsedCanvasItem::Damaged
 }
 
 fn parse_canvas_json(json: &str) -> Option<(CanvasDoc, bool)> {
@@ -1095,6 +1182,8 @@ pub struct PageVersion {
     pub word_count: i64,
     /// When the page last looked like this.
     pub saved_at: i64,
+    /// Readable summary of a geometry-only version (empty otherwise).
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5537,6 +5626,92 @@ mod tests {
         let json = serde_json::to_string(&cropped).unwrap();
         assert_eq!(json, r#"{"crop":[0.5,0.0,1.0,1.0]}"#);
         assert_eq!(serde_json::from_str::<PictureMeta>(&json).unwrap(), cropped);
+    }
+
+    #[test]
+    fn geometry_page_items_round_trip_and_share_payloads() {
+        let mut construction = folio_geometry::Construction::new();
+        construction.input("A = (0, 0)", false).unwrap();
+        construction.input("B = (5, 0)", false).unwrap();
+        construction.input("s = Segment(A, B)", false).unwrap();
+        let shared = Arc::new(construction);
+        let kind = CanvasKind::Geometry {
+            construction: Arc::clone(&shared),
+        };
+        assert!(Arc::ptr_eq(&shared, &shared));
+        let item = CanvasItem::new(kind, 40.0, 120.0, 400.0, 300.0);
+        let mut canvas = CanvasDoc::default();
+        canvas.add(item);
+        let snapshot = canvas.clone();
+        if let CanvasKind::Geometry { construction } = &mut canvas.items[0].kind {
+            let editable = Arc::make_mut(construction);
+            editable.input("c = Circle(A, 2)", false).unwrap();
+        }
+        // The undo snapshot still shares its immutable payload; editing replaced only
+        // the live item's payload.
+        if let (
+            CanvasKind::Geometry {
+                construction: before,
+            },
+            CanvasKind::Geometry {
+                construction: after,
+            },
+        ) = (&snapshot.items[0].kind, &canvas.items[0].kind)
+        {
+            assert!(!Arc::ptr_eq(before, after));
+            assert_eq!(before.objects.len(), 3);
+            assert_eq!(after.objects.len(), 4);
+        } else {
+            panic!("geometry items");
+        }
+        let json = canvas.to_json();
+        let (back, lossy) = CanvasDoc::from_json_lossy(&json);
+        assert!(!lossy);
+        assert_eq!(back.to_json(), json);
+        assert_eq!(back.plain_text(), "");
+        assert!(back.geometry_summary().is_some());
+        assert!(back
+            .items
+            .iter()
+            .all(|item| item.kind.label() == t!("item-geometry")));
+    }
+
+    #[test]
+    fn future_objects_inside_a_geometry_construction_survive_page_editing() {
+        let future = r#"{ "id": 2, "name": "Future", "type": "future_algebra", "opaque": { "keep": [1, 2, 3] } }"#;
+        let construction_json = format!(
+            r#"{{"version":1,"view":{{"mode":"fixed"}},"objects":[{{"id":1,"name":"A","type":"point","x":0,"y":0}},{future},{{"id":3,"name":"B","type":"point","x":4,"y":0}},{{"id":4,"name":"s","type":"segment","a":1,"b":3}}]}}"#
+        );
+        let (construction, lossy) =
+            folio_geometry::Construction::from_json_lossy(&construction_json);
+        assert!(!lossy);
+        let mut canvas = CanvasDoc::default();
+        canvas.add(CanvasItem::new(
+            CanvasKind::Geometry {
+                construction: Arc::new(construction),
+            },
+            40.0,
+            120.0,
+            400.0,
+            300.0,
+        ));
+        canvas.repair();
+        let stored = canvas.to_json();
+        assert!(stored.contains("future_algebra"));
+        assert!(
+            stored.contains(future),
+            "unknown definition stays byte-for-byte: {stored}"
+        );
+        let (back, lossy) = CanvasDoc::from_json_lossy(&stored);
+        assert!(!lossy);
+        assert_eq!(back.to_json(), stored);
+        if let CanvasKind::Geometry { construction } = &back.items[0].kind {
+            assert_eq!(construction.unsupported_objects().len(), 1);
+            let eval = construction.evaluate();
+            assert!(eval.objects.iter().any(|object| !object.state.is_valid()));
+        } else {
+            panic!("geometry");
+        }
     }
 
     #[test]

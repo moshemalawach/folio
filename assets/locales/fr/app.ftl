@@ -556,3 +556,11 @@ app-shortcut-move-page-order = Monter / descendre la page (hors d’une note)
 app-shortcut-sections = Section suivante / précédente
 app-shortcut-back-forward = Revenir / avancer dans les pages visitées
 app-shortcut-zoom = Zoom avant / arrière (hors d’une note)
+app-version-geometry-summary = Géométrie : { $summary }
+
+app-print-geometry-scale = Échelle de la géométrie
+app-print-geometry-scale-actual = Taille réelle (1 cm = 1 cm)
+app-print-geometry-scale-tile = Mosaïque en taille réelle (feuilles A4, chevauchement de 5 mm)
+app-print-geometry-scale-fit = Ajuster à la page (pas à l’échelle)
+app-print-geometry-scale-custom = Échelle
+app-print-geometry-scale-percent = Pourcentage d’échelle

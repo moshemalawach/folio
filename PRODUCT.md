@@ -2,7 +2,7 @@
 
 ## What it is
 
-Folio is a local-first notebook: native, free of any account, and built around free-form pages. It has notebooks, section groups, sections, pages and subpages, and its pages let you click anywhere and type into a note container. A note holds outlines, tags, tables, pictures, equations and files, and the page around it takes ink, shapes and PDF printouts. Everything stays on the computer, and the interface is in English or French.
+Folio is a local-first notebook: native, free of any account, and built around free-form pages. It has notebooks, section groups, sections, pages and subpages, and its pages let you click anywhere and type into a note container. A note holds outlines, tags, tables, pictures, equations and files, the page around it takes ink, shapes, live geometry constructions and function graphs, and it takes PDF printouts. Everything stays on the computer, and the interface is in English or French.
 
 The first audience is a school pupil working with an occupational therapist. The pupil types class notes into outlines and to-do lists, writes on a worksheet printed into the page, follows a timeline of the term, and has a page read back in the Immersive Reader. The product is for one person at a desk: writing quickly, coming back to the same pages often, and searching everything without thinking about where it lives.
 
@@ -19,6 +19,7 @@ The first audience is a school pupil working with an occupational therapist. The
 - One free-form page type: the title, date and time on the page; note containers with outline levels, styles, bullets, numbering and tags in the margin; rule lines and page colours.
 - The Home, Insert, Draw, History, Review, View and Help tabs, in a Classic or Simplified ribbon, with contextual Table, Picture, Equation and Audio & Video tabs.
 - Tables, pictures, attached files, PDF file printouts, links, audio recordings, equations, symbols, date and time stamps, page templates and Folio's frise (a timeline).
+- Live 2D geometry constructions and function graphs as page objects: points, lines, circles, measures, transformations, sliders, loci, inequalities, tables and numerical analysis, edited from an independent Geometry drawer with an input line, keyboard paths and accessible objects; fixed-scale actual-size printing and vector SVG/PNG output.
 - Ink: pens, highlighters, erasers, the lasso, shapes and Ink to Shape.
 - Page versions, Recent Edits, spelling in English and French, search with scopes, Find Tags and find on page.
 - Importing notebooks (`.onepkg`, notebook folders, `.one` sections), with a report of what was left out.
@@ -33,7 +34,7 @@ The first audience is a school pupil working with an occupational therapist. The
 - **Ink recognition:** no handwriting or maths turned into text, and no text recognition (OCR) in pictures or printouts.
 - **Dictation:** no dictation, transcription or other speech to text. Read-aloud uses the system's own voice.
 - **Online services:** no AI assistant, web research, translation, online pictures or video, stickers or live components.
-- **External integrations:** no task sync, e-mailed pages, meeting details, embedded spreadsheets or diagrams, or linked notes.
+- **External integrations:** no task sync, e-mailed pages, meeting details, embedded spreadsheets or external diagram services, or linked notes.
 - **Third-party branding:** no third-party logos or product names in the interface. Folio keeps its own name and mark.
 
 These are deliberate, and adding anything must not make the local notebook slower or noisier. Other gaps, such as section passwords, more built-in tags, more windows and signed installers, are simply not built yet.

@@ -19,6 +19,7 @@ use crate::audio;
 use crate::db::{DbResult, Library};
 use crate::editor::{self, AttachmentAction, EditorState, MediaView, ToolbarCommand};
 use crate::find::{self, FindState, MatchPlace, MilestoneField};
+use crate::geometry::{GeometryUiState, ToolOutcome};
 use crate::i18n::{self, t};
 use crate::icons;
 use crate::images::{self, TextureCache};
@@ -1002,7 +1003,8 @@ pub struct CanvasState {
     note_leads: HashMap<u64, f32>,
     /// The page's far corner (`content_far`) and the item and stroke counts it was
     /// measured with: `cached_far`.
-    far: Option<(usize, usize, Pos2)>,
+    pub(crate) far: Option<(usize, usize, Pos2)>,
+    pub geometry: GeometryUiState,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1106,6 +1108,7 @@ impl Default for CanvasState {
             calendar: None,
             note_leads: HashMap::new(),
             far: None,
+            geometry: GeometryUiState::default(),
         }
     }
 }
@@ -1124,6 +1127,8 @@ impl CanvasState {
             (self.pen, self.ink_color, self.ink_width, self.lock_drawing);
         let recording = self.recording.take();
         let printout = self.printout.take();
+        let mut geometry = std::mem::take(&mut self.geometry);
+        geometry.reset_for_page();
         let mut views = std::mem::take(&mut self.views);
         if let Some(view) = self.scene_rect.filter(|_| !self.page_id.is_empty()) {
             views.insert(self.page_id.clone(), (view, self.viewport));
@@ -1148,6 +1153,7 @@ impl CanvasState {
             views,
             scene_rect,
             viewport,
+            geometry,
             ..Self::default()
         };
     }
@@ -1290,7 +1296,7 @@ impl CanvasState {
     /// Records `doc`, the canvas just before a change, as an undo step. Typing in the
     /// active note is committed first as its own step, so undo takes back the change and
     /// then the typing, in that order.
-    fn push_undo(&mut self, doc: &CanvasDoc) {
+    pub(crate) fn push_undo(&mut self, doc: &CanvasDoc) {
         self.typing = None;
         self.last_nudge = None;
         if let Some((owner, snapshot)) = self.text_snapshot.take() {
@@ -1372,7 +1378,7 @@ impl CanvasState {
         !(just_created && note_was_blank(snapshot, owner))
     }
 
-    fn push_snapshot(&mut self, doc: &CanvasDoc) {
+    pub(crate) fn push_snapshot(&mut self, doc: &CanvasDoc) {
         if self.undo.back() == Some(doc) {
             return;
         }
@@ -1434,6 +1440,47 @@ impl CanvasState {
         true
     }
 
+    pub(crate) fn repair_geometry(&mut self, page: &Page) {
+        self.geometry.evaluator.clear();
+        if self.geometry.editing.is_some_and(|id| {
+            page.canvas
+                .item(id)
+                .is_none_or(|item| !item.kind.is_geometry())
+        }) {
+            self.geometry.editing = None;
+            self.geometry.active_item = None;
+            self.geometry.active_object = None;
+            self.geometry.pending.clear();
+            self.geometry.pending_objects.clear();
+            self.geometry.drag = None;
+            self.geometry.animation = None;
+            self.geometry.trace = None;
+        }
+        if self.geometry.active_item.is_some_and(|id| {
+            page.canvas
+                .item(id)
+                .is_none_or(|item| !item.kind.is_geometry())
+        }) {
+            self.geometry.active_item = page
+                .canvas
+                .items
+                .iter()
+                .find(|item| item.kind.is_geometry())
+                .map(|item| item.id);
+        }
+        if let Some(object) = self.geometry.active_object {
+            let still_there = self
+                .geometry
+                .active_item
+                .and_then(|id| page.canvas.item(id))
+                .and_then(|item| item.kind.geometry())
+                .is_some_and(|construction| construction.object(object).is_some());
+            if !still_there {
+                self.geometry.active_object = None;
+            }
+        }
+    }
+
     fn repair_selection(&mut self, page: &Page) {
         // Undo and redo bring back a note's place and its tags together: nothing must move
         // it again for its tags.
@@ -1454,6 +1501,7 @@ impl CanvasState {
             self.text_snapshot = None;
         }
         self.drag = None;
+        self.repair_geometry(page);
         self.editing_label = None;
         if self
             .equation_edit
@@ -2472,6 +2520,13 @@ fn canvas_keys(
         }
         return changed;
     }
+    if state.geometry.editing.is_some()
+        && !menu_open
+        && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        crate::geometry::handle_escape(state);
+        return changed;
+    }
     let leaving_text = state.active_text.is_some()
         || state.editing_label.is_some()
         || state.equation_edit.is_some();
@@ -2502,6 +2557,7 @@ fn canvas_keys(
     if ctx.egui_wants_keyboard_input() {
         return changed;
     }
+    changed |= crate::geometry::handle_shortcuts(ctx, page, state);
 
     let redo_shortcut = egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
     let undo_shortcut = egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
@@ -3766,6 +3822,7 @@ fn delete_item(page: &mut Page, state: &mut CanvasState, id: u64) {
         state.drag = None;
     }
     forget_deleted_equation(page, state);
+    state.repair_geometry(page);
 }
 
 /// Ends the session of an equation that was just deleted while it was typed. One inserted
@@ -3806,6 +3863,7 @@ fn delete_selection(page: &mut Page, state: &mut CanvasState) -> bool {
     }
     state.drag = None;
     forget_deleted_equation(page, state);
+    state.repair_geometry(page);
     true
 }
 
@@ -4327,6 +4385,11 @@ fn edit_item(page: &mut Page, state: &mut CanvasState, id: u64) -> bool {
         CanvasKind::File { .. } => state.item_action = Some((id, ItemAction::Open)),
         CanvasKind::Audio { .. } => state.item_action = Some((id, ItemAction::TogglePlay)),
         CanvasKind::Equation { .. } => return begin_equation_edit(page, state, id),
+        CanvasKind::Geometry { .. } => {
+            state.geometry.enter_editing(id);
+            state.selection.set_one(id);
+            state.active_text = None;
+        }
         _ => {}
     }
     false
@@ -4575,6 +4638,42 @@ fn type_into_note(
 
 /// Insert › Equation and Alt+=: an empty equation block at the caret, or in a new note
 /// at the insertion point, with its source field taking the keyboard.
+pub fn insert_geometry(
+    ctx: &egui::Context,
+    page: &mut Page,
+    state: &mut CanvasState,
+    graph: bool,
+) -> bool {
+    let _ = ctx;
+    state.push_undo(&page.canvas);
+    let construction = if graph {
+        folio_geometry::Construction::graph()
+    } else {
+        folio_geometry::Construction::new()
+    };
+    let at = state.last_click.unwrap_or_else(|| state.view_center());
+    let width = 420.0;
+    let height = 315.0;
+    let x = (at.x - width / 2.0).max(0.0).round();
+    let y = (at.y - height / 2.0).max(ITEM_TOP).round();
+    let id = page.canvas.add(CanvasItem::new(
+        CanvasKind::Geometry {
+            construction: Arc::new(construction),
+        },
+        x,
+        y,
+        width,
+        height,
+    ));
+    state.selection.set_one(id);
+    state.active_text = None;
+    state.geometry.enter_editing(id);
+    state.geometry.message = t!("geometry-hint-select").into_owned();
+    state.geometry.error = false;
+    state.far = None;
+    true
+}
+
 fn insert_equation(
     ctx: &egui::Context,
     page: &mut Page,
@@ -4827,6 +4926,8 @@ pub fn run_ribbon_cmd(
             );
         }
         Cmd::Equation => changed |= insert_equation(ui.ctx(), page, state, editor_state),
+        Cmd::Geometry => changed |= insert_geometry(ui.ctx(), page, state, false),
+        Cmd::Graph => changed |= insert_geometry(ui.ctx(), page, state, true),
         Cmd::ReadyEquation(index) => {
             if let Some((_, source)) = math::READY_EQUATIONS.get(usize::from(index)) {
                 let source = (*source).to_string();
@@ -5628,6 +5729,28 @@ fn canvas_contents(
             );
         }
     }
+    for preserved in page.canvas.preserved_items() {
+        let rect = preserved.rect();
+        let hovered = vp.hovering(rect);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(4),
+            theme::with_alpha(t.warning, if hovered { 40 } else { 24 }),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(vp.px(1.0), t.warning),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            t!("canvas-preserved-item", kind = preserved.kind.as_str()),
+            theme::ui(12.0 / state.zoom.max(0.01)),
+            t.warning,
+        );
+    }
     changed |= page_header(ui, page, state, editor_state, vp, t);
 
     // Middle- and right-drag pan the page with every tool; only the left button draws a
@@ -5643,6 +5766,9 @@ fn canvas_contents(
                             editor_state.focus_title(false);
                         } else {
                             // Type anywhere: a click on empty paper starts a note there.
+                            if state.geometry.editing.is_some() {
+                                state.geometry.exit_editing();
+                            }
                             state.last_click = Some(pos);
                             add_text(page, state, editor_state, pos);
                             changed = true;
@@ -5701,6 +5827,8 @@ fn canvas_contents(
                     let creation = [
                         (icons::TEXT_AA, t!("canvas-menu-text-here")),
                         (icons::MATH_OPERATIONS, t!("canvas-menu-equation-here")),
+                        (icons::SHAPES, t!("canvas-menu-geometry-here")),
+                        (icons::MATH_OPERATIONS, t!("canvas-menu-graph-here")),
                         (icons::IMAGE, t!("canvas-menu-picture")),
                         (icons::PAPERCLIP, t!("canvas-menu-file")),
                     ];
@@ -5787,7 +5915,8 @@ fn canvas_contents(
                         ui.separator();
                     }
                     let at = state.menu_at.unwrap_or_else(|| state.view_center());
-                    let [text_here, equation_here, picture, file] = &creation;
+                    let [text_here, equation_here, geometry_here, graph_here, picture, file] =
+                        &creation;
                     if widgets::menu_item(ui, Some(text_here.0), &text_here.1, t).clicked() {
                         add_text(page, state, editor_state, at);
                         changed = true;
@@ -5798,6 +5927,17 @@ fn canvas_contents(
                         // A new note holding an equation block, at the point clicked.
                         state.last_click = Some(at);
                         changed |= insert_equation(ui.ctx(), page, state, editor_state);
+                        ui.close();
+                    }
+                    if widgets::menu_item(ui, Some(geometry_here.0), &geometry_here.1, t).clicked()
+                    {
+                        state.last_click = Some(at);
+                        changed |= insert_geometry(ui.ctx(), page, state, false);
+                        ui.close();
+                    }
+                    if widgets::menu_item(ui, Some(graph_here.0), &graph_here.1, t).clicked() {
+                        state.last_click = Some(at);
+                        changed |= insert_geometry(ui.ctx(), page, state, true);
                         ui.close();
                     }
                     if widgets::menu_item(ui, Some(picture.0), &picture.1, t).clicked() {
@@ -5915,6 +6055,7 @@ fn canvas_contents(
     // The items have seen the corner drag that ended last frame.
     state.resized = None;
     changed |= update_drag(ui, page, state, editor_state);
+    changed |= update_geometry_drag(ui, page, state);
     if matches!(state.tool, CanvasTool::Select | CanvasTool::Lasso) && state.selection.is_group() {
         let area = selection_bounds(page, &state.selection).expand(vp.px(8.0));
         if area.is_finite() {
@@ -6471,6 +6612,9 @@ fn text_item(
     );
     if body.clicked() && state.tool == CanvasTool::Select {
         let pointer = scene_pointer(ui);
+        if state.geometry.editing.is_some() {
+            state.geometry.exit_editing();
+        }
         if adding_to_selection(ui) {
             surrender_text_focus(ui);
             state.active_text = None;
@@ -6783,6 +6927,10 @@ impl MenuKind {
                 edit: false,
                 latex: false,
             },
+            CanvasKind::Geometry { .. } => MenuKind::Object {
+                edit: true,
+                latex: false,
+            },
         }
     }
 
@@ -6893,6 +7041,7 @@ impl ItemRow {
                 let label = match kind {
                     Some(CanvasKind::Timeline { .. }) => t!("canvas-edit-frise"),
                     Some(CanvasKind::Equation { .. }) => t!("canvas-menu-edit-equation"),
+                    Some(CanvasKind::Geometry { .. }) => t!("canvas-menu-edit-geometry"),
                     _ => t!("canvas-menu-edit-label"),
                 };
                 (icons::RENAME, label, none())
@@ -7179,6 +7328,10 @@ fn object_item(
     let rect = item.rect();
     let selected = state.selection.contains(id);
     let primary = state.selection.primary() == Some(id);
+    let geometry_kind = item.kind.is_geometry();
+    let geometry_editing = geometry_kind && state.geometry.editing == Some(id);
+    let geometry_switch_click =
+        geometry_kind && state.geometry.editing.is_some() && !geometry_editing;
     let mut changed = false;
     let resize = match &item.kind {
         CanvasKind::Image {
@@ -7267,6 +7420,43 @@ fn object_item(
             changed |= equation_item(ui, page, state, t, index, rect);
             ResizeMode::Aspect
         }
+        CanvasKind::Geometry { construction } => {
+            let construction = construction.clone();
+            let preview = crate::geometry::animation_preview(&construction, &state.geometry, id);
+            let shown = preview.as_ref().unwrap_or(&construction);
+            let decimal_comma = i18n::lang() == i18n::Lang::Fr;
+            let evaluation = state.geometry.evaluator.evaluate(shown);
+            let list = shown.display_list_with(
+                &evaluation,
+                item.width as f64,
+                item.height as f64,
+                decimal_comma,
+            );
+            let editing = state.geometry.editing == Some(id);
+            crate::geometry::paint_display_list(
+                ui.painter(),
+                rect,
+                &list,
+                t,
+                state.geometry.active_object,
+                editing,
+                ui,
+            );
+            crate::geometry::expose_accessibility(ui, &page.id, id, rect, &list);
+            crate::geometry::paint_trace(
+                ui.painter(),
+                rect,
+                &list,
+                &evaluation,
+                &state.geometry,
+                t,
+                decimal_comma,
+            );
+            if state.geometry.active_item != Some(id) {
+                state.geometry.active_item = Some(id);
+            }
+            ResizeMode::Free
+        }
         CanvasKind::Text { .. } => return false,
     };
 
@@ -7303,6 +7493,7 @@ fn object_item(
     // Only the Type tool picks items up; with a shape or pen tool, drags start new
     // shapes or strokes even on top of existing items.
     let picking = state.tool == CanvasTool::Select;
+    let kind_snapshot = page.canvas.item(id).map(|item| item.kind.clone());
     if picking && (near || selected || dragging) && state.editing_label != Some(id) {
         let hit = match outline {
             Some((_, _, half_width)) => rect.expand(vp.px(8.0) + half_width),
@@ -7315,19 +7506,55 @@ fn object_item(
         );
         if state.tool == CanvasTool::Select {
             if response.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                if geometry_editing {
+                    let cursor = match state.geometry.tool {
+                        crate::geometry::GeometryTool::Select => CursorIcon::Grab,
+                        crate::geometry::GeometryTool::PanZoom => CursorIcon::Grabbing,
+                        _ => CursorIcon::Crosshair,
+                    };
+                    ui.ctx().set_cursor_icon(cursor);
+                } else {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
             }
             if response.clicked() {
-                if adding_to_selection(ui) {
+                if geometry_switch_click {
+                    state.selection.set_one(id);
+                    state.active_text = None;
+                    state.geometry.active_item = Some(id);
+                    if state.geometry.tool != crate::geometry::GeometryTool::Select {
+                        state.geometry.editing = Some(id);
+                        state.geometry.active_object = None;
+                        state.geometry.pending.clear();
+                        state.geometry.pending_objects.clear();
+                        state.geometry.drawer_open = true;
+                    } else {
+                        state.geometry.exit_editing();
+                        state.geometry.active_item = Some(id);
+                    }
+                } else if geometry_editing {
+                    if adding_to_selection(ui) {
+                        state.selection.toggle(id);
+                    } else {
+                        state.select(id);
+                    }
+                    changed |= geometry_click_at(ui, page, state, id, rect, vp);
+                } else if adding_to_selection(ui) {
+                    if !geometry_kind {
+                        state.geometry.exit_editing();
+                    }
                     state.selection.toggle(id);
                     state.active_text = None;
                 } else {
+                    if !geometry_kind && state.geometry.editing.is_some() {
+                        state.geometry.exit_editing();
+                    }
                     state.select(id);
                 }
             }
             if response.double_clicked() {
                 let mut equation = false;
-                match &item.kind {
+                match kind_snapshot.as_ref().unwrap() {
                     CanvasKind::Timeline { milestones, .. } => {
                         state.timeline_editor = Some(TimelineEditor {
                             item_id: id,
@@ -7343,6 +7570,11 @@ fn object_item(
                         state.item_action = Some((id, ItemAction::TogglePlay))
                     }
                     CanvasKind::Equation { .. } => equation = true,
+                    CanvasKind::Geometry { .. } => {
+                        state.geometry.enter_editing(id);
+                        state.selection.set_one(id);
+                        state.active_text = None;
+                    }
                     _ => {}
                 }
                 if equation {
@@ -7350,10 +7582,18 @@ fn object_item(
                 }
             }
             if response.drag_started() {
-                if !state.selection.contains(id) {
-                    state.select(id);
+                if geometry_editing {
+                    geometry_drag_start(ui, page, state, id, rect, vp);
+                } else if geometry_kind {
+                    if !state.selection.contains(id) {
+                        state.select(id);
+                    }
+                } else {
+                    if !state.selection.contains(id) {
+                        state.select(id);
+                    }
+                    begin_drag(ui, page, state, id, DragMode::Move);
                 }
-                begin_drag(ui, page, state, id, DragMode::Move);
             }
         }
         if response.secondary_clicked() && !state.selection.contains(id) {
@@ -7390,6 +7630,243 @@ fn object_item(
         changed |= item_chrome(ui, page, state, id, rect, vp, t, resize);
     }
     changed
+}
+
+fn geometry_click_at(
+    ui: &Ui,
+    page: &mut Page,
+    state: &mut CanvasState,
+    id: u64,
+    rect: Rect,
+    vp: Viewport,
+) -> bool {
+    let Some(pointer) = scene_pointer(ui) else {
+        return false;
+    };
+    let local = pointer - rect.min;
+    let decimal_comma = i18n::lang() == i18n::Lang::Fr;
+    let (width, height) = page
+        .canvas
+        .item(id)
+        .map(|item| (item.width, item.height))
+        .unwrap_or((1.0, 1.0));
+    let Some(construction) = page.canvas.item(id).and_then(|item| item.kind.geometry()) else {
+        return false;
+    };
+    let snap = construction.snap(
+        width as f64,
+        height as f64,
+        local.x as f64,
+        local.y as f64,
+        vp.px(12.0) as f64,
+    );
+    let hit = construction.hit_test(
+        width as f64,
+        height as f64,
+        local.x as f64,
+        local.y as f64,
+        vp.px(8.0) as f64,
+        decimal_comma,
+    );
+    let before = page.canvas.clone();
+    let world = snap.world;
+    let outcome = {
+        let Some(construction) = page
+            .canvas
+            .item_mut(id)
+            .and_then(|item| item.kind.geometry_mut())
+        else {
+            return false;
+        };
+        state
+            .geometry
+            .click(construction, id, &snap, hit.as_ref(), world, decimal_comma)
+    };
+    match outcome {
+        ToolOutcome::Changed(_) => {
+            state.push_snapshot(&before);
+            state.far = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn geometry_drag_start(
+    ui: &Ui,
+    page: &mut Page,
+    state: &mut CanvasState,
+    id: u64,
+    rect: Rect,
+    vp: Viewport,
+) {
+    let Some(pointer) = scene_pointer(ui) else {
+        return;
+    };
+    let local = pointer - rect.min;
+    let decimal_comma = i18n::lang() == i18n::Lang::Fr;
+    let Some(item) = page.canvas.item(id) else {
+        return;
+    };
+    let (width, height) = (item.width as f64, item.height as f64);
+    let Some(construction) = item.kind.geometry() else {
+        return;
+    };
+    let snap = construction.snap(
+        width,
+        height,
+        local.x as f64,
+        local.y as f64,
+        vp.px(12.0) as f64,
+    );
+    let hit = construction.hit_test(
+        width,
+        height,
+        local.x as f64,
+        local.y as f64,
+        vp.px(8.0) as f64,
+        decimal_comma,
+    );
+    let slider = {
+        let list = construction.display_list(width, height, decimal_comma);
+        list.commands.iter().find_map(|command| match command {
+            folio_geometry::DrawCommand::Slider {
+                id: slider, rect, ..
+            } if local.x as f64 >= rect.0
+                && local.y as f64 >= rect.1
+                && local.x as f64 <= rect.0 + rect.2
+                && local.y as f64 <= rect.1 + rect.3 =>
+            {
+                Some(*slider)
+            }
+            _ => None,
+        })
+    };
+    let kind = if state.geometry.tool == crate::geometry::GeometryTool::PanZoom {
+        Some(crate::geometry::DragKind::Pan)
+    } else if state.geometry.tool == crate::geometry::GeometryTool::Select {
+        if let Some(slider) = slider {
+            state.geometry.active_object = Some(slider);
+            Some(crate::geometry::DragKind::Slider(slider))
+        } else {
+            state
+                .geometry
+                .drag_kind(construction, id, hit.as_ref(), snap.world, None)
+        }
+    } else {
+        None
+    };
+    let Some(kind) = kind else {
+        return;
+    };
+    state.geometry.drag = Some(crate::geometry::GeometryDrag {
+        item: id,
+        kind,
+        before: page.canvas.clone(),
+        last_world: snap.world,
+        changed: false,
+    });
+}
+
+fn update_geometry_drag(ui: &Ui, page: &mut Page, state: &mut CanvasState) -> bool {
+    let Some(mut drag) = state.geometry.drag.take() else {
+        return false;
+    };
+    if !ui.input(|input| input.pointer.primary_down()) {
+        if drag.changed {
+            state.push_snapshot(&drag.before);
+            state.far = None;
+            return true;
+        }
+        return false;
+    }
+    let Some(pointer) = scene_pointer(ui) else {
+        state.geometry.drag = Some(drag);
+        return false;
+    };
+    let Some(rect) = page.canvas.item(drag.item).map(|item| item.rect()) else {
+        return false;
+    };
+    let local = pointer - rect.min;
+    let Some(item) = page.canvas.item(drag.item) else {
+        return false;
+    };
+    let (width, height) = (item.width as f64, item.height as f64);
+    let decimal_comma = i18n::lang() == i18n::Lang::Fr;
+    let Some(construction) = item.kind.geometry() else {
+        return false;
+    };
+    let projection = construction.projection(width, height);
+    let world = projection.screen_to_world(local.x as f64, local.y as f64);
+    let slider_info = if let crate::geometry::DragKind::Slider(slider) = drag.kind {
+        construction
+            .display_list(width, height, decimal_comma)
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                folio_geometry::DrawCommand::Slider {
+                    id, rect, min, max, ..
+                } if *id == slider => {
+                    let fraction = if max > min {
+                        ((local.x as f64 - rect.0 - 8.0) / (rect.2 - 16.0).max(1.0)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    Some((fraction, *min, *max))
+                }
+                _ => None,
+            })
+    } else {
+        None
+    };
+    let mut pan_delta = (0.0_f64, 0.0_f64);
+    let changed = {
+        let Some(construction) = page
+            .canvas
+            .item_mut(drag.item)
+            .and_then(|item| item.kind.geometry_mut())
+        else {
+            return false;
+        };
+        match drag.kind {
+            crate::geometry::DragKind::Point(id) => {
+                let is_path = construction.object(id).is_some_and(|object| {
+                    matches!(
+                        object.definition,
+                        folio_geometry::Definition::PointOnPath { .. }
+                    )
+                });
+                if is_path {
+                    state.geometry.drag_update(construction, drag.kind, world)
+                } else {
+                    construction.move_free_point(id, world.x, world.y).is_ok()
+                }
+            }
+            crate::geometry::DragKind::Slider(slider) => {
+                let Some((fraction, min, max)) = slider_info else {
+                    return false;
+                };
+                let value = min + (max - min) * fraction;
+                state.geometry.active_object = Some(slider);
+                construction.set_parameter(slider, value).is_ok()
+            }
+            crate::geometry::DragKind::Pan => {
+                let delta = world.sub(drag.last_world);
+                pan_delta = (delta.x, delta.y);
+                construction.view.center[0] -= delta.x;
+                construction.view.center[1] -= delta.y;
+                true
+            }
+        }
+    };
+    drag.last_world = if matches!(drag.kind, crate::geometry::DragKind::Pan) {
+        folio_geometry::Point::new(world.x - pan_delta.0, world.y - pan_delta.1)
+    } else {
+        world
+    };
+    drag.changed |= changed;
+    state.geometry.drag = Some(drag);
+    false
 }
 
 /// Shift or Ctrl (Cmd on macOS) held: clicks add to or take from the selection.

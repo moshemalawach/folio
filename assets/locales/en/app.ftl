@@ -553,3 +553,11 @@ app-shortcut-move-page-order = Move the page up / down (outside a note)
 app-shortcut-sections = Next / previous section
 app-shortcut-back-forward = Back / forward through the pages visited
 app-shortcut-zoom = Zoom in / out (outside a note)
+app-version-geometry-summary = Geometry: { $summary }
+
+app-print-geometry-scale = Geometry scale
+app-print-geometry-scale-actual = Actual size (1 cm = 1 cm)
+app-print-geometry-scale-tile = Tile at actual size (A4 sheets, 5 mm overlap)
+app-print-geometry-scale-fit = Fit to page (not to scale)
+app-print-geometry-scale-custom = Scale
+app-print-geometry-scale-percent = Scale percent

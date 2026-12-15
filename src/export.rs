@@ -15,8 +15,17 @@ use crate::util;
 /// Files and recordings up to this size travel inside an exported page.
 const EMBED_LIMIT: u64 = 10 * 1024 * 1024;
 
+#[allow(dead_code)]
 pub fn print_page(page: &Page, library: &Library) -> Result<PathBuf, String> {
-    let html = canvas_print_html(page, library);
+    print_page_with_scale(page, library, GeometryPrintScale::default())
+}
+
+pub fn print_page_with_scale(
+    page: &Page,
+    library: &Library,
+    choice: GeometryPrintScale,
+) -> Result<PathBuf, String> {
+    let html = canvas_print_html_with_scale(page, library, choice);
     // Written inside the user's own data folder rather than the shared temp directory,
     // where a predictable name could be pre-created by someone else. One file per page,
     // replaced on each print.
@@ -28,8 +37,24 @@ pub fn print_page(page: &Page, library: &Library) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+#[allow(dead_code)]
 pub fn canvas_print_html(page: &Page, library: &Library) -> String {
-    canvas_html(page, library, true)
+    canvas_print_html_with_scale(page, library, GeometryPrintScale::default())
+}
+
+pub fn canvas_true_scale_html(page: &Page, library: &Library) -> String {
+    canvas_html_inner(
+        page,
+        library,
+        true,
+        PageScaleMode::Actual,
+        &format!(
+            " data-print-scale=\"actual\" data-print-choice=\"{}\"",
+            GeometryPrintScale::ActualSize.code()
+        ),
+        None,
+        "actual",
+    )
 }
 
 pub fn canvas_export_html(page: &Page, library: &Library) -> String {
@@ -117,12 +142,59 @@ fn title_width(title: &str) -> f32 {
     text + 24.0
 }
 
-fn canvas_html(page: &Page, library: &Library, print: bool) -> String {
+pub const PRINT_MARGIN_MM: f32 = 10.0;
+pub const A4_LANDSCAPE_WIDTH_MM: f32 = 297.0;
+pub const A4_LANDSCAPE_HEIGHT_MM: f32 = 210.0;
+pub const PRINTABLE_WIDTH_MM: f32 = A4_LANDSCAPE_WIDTH_MM - 2.0 * PRINT_MARGIN_MM;
+pub const PRINTABLE_HEIGHT_MM: f32 = A4_LANDSCAPE_HEIGHT_MM - 2.0 * PRINT_MARGIN_MM;
+pub const CSS_PX_PER_MM: f32 = 96.0 / 25.4;
+pub const TILE_OVERLAP_MM: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum GeometryPrintScale {
+    #[default]
+    ActualSize,
+    TileAtActualSize,
+    FitToPage,
+    Scale(f32),
+}
+
+impl GeometryPrintScale {
+    pub fn code(self) -> &'static str {
+        match self {
+            GeometryPrintScale::ActualSize => "actual",
+            GeometryPrintScale::TileAtActualSize => "tile",
+            GeometryPrintScale::FitToPage => "fit",
+            GeometryPrintScale::Scale(_) => "scaled",
+        }
+    }
+}
+
+pub fn page_has_geometry(page: &Page) -> bool {
+    page.canvas.items.iter().any(|item| item.kind.is_geometry())
+}
+
+pub fn page_has_fixed_geometry(page: &Page) -> bool {
+    page.canvas.items.iter().any(|item| match &item.kind {
+        CanvasKind::Geometry { construction } => {
+            construction.view.mode == folio_geometry::ViewMode::Fixed
+        }
+        _ => false,
+    })
+}
+
+fn page_layout(page: &Page) -> (f32, f32, f32, f32) {
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for item in &page.canvas.items {
+        min_x = min_x.min(item.x);
+        min_y = min_y.min(item.y);
+        max_x = max_x.max(item.x + item.width);
+        max_y = max_y.max(item.y + item.height);
+    }
+    for item in page.canvas.preserved_items() {
         min_x = min_x.min(item.x);
         min_y = min_y.min(item.y);
         max_x = max_x.max(item.x + item.width);
@@ -158,23 +230,20 @@ fn canvas_html(page: &Page, library: &Library, print: bool) -> String {
     max_y += pad;
     let width = (max_x - min_x).max(400.0);
     let height = (max_y - min_y).max(260.0);
-    // The page is laid out at its own size inside `.sheet-inner`, which one CSS transform
-    // shrinks to fit the sheet: item boxes, ink and text all scale together, exactly once.
-    // A printout is read page after page: it keeps the sheet's width and runs on over
-    // as many printed sheets as it needs, instead of shrinking to fit one.
-    let printout = page
-        .canvas
-        .items
-        .iter()
-        .any(|item| item.kind.printout().is_some());
-    let scale = if printout {
-        (1080.0 / width).clamp(0.15, 1.0)
-    } else {
-        (1080.0 / width).min(720.0 / height).clamp(0.15, 1.0)
-    };
-    let scaled_width = width * scale;
-    let scaled_height = height * scale;
+    (min_x, min_y, width, height)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn page_inner_html(
+    page: &Page,
+    library: &Library,
+    print: bool,
+    min_x: f32,
+    min_y: f32,
+    width: f32,
+    height: f32,
+    svg_scale: &str,
+) -> (String, String, String) {
     let mut items = String::new();
     let mut ordered: Vec<&CanvasItem> = page.canvas.items.iter().collect();
     // Background pictures lie under everything, as the page paints them, whatever their z.
@@ -415,6 +484,23 @@ fn canvas_html(page: &Page, library: &Library, print: bool) -> String {
                     }
                 }
             }
+            CanvasKind::Geometry { construction } => {
+                let decimal_comma = crate::i18n::lang() == crate::i18n::Lang::Fr;
+                let display =
+                    construction.display_list(item_width as f64, item_height as f64, decimal_comma);
+                let svg = if svg_scale == "actual" {
+                    display.to_svg()
+                } else {
+                    display.to_svg().replace(
+                        "data-scale=\"actual\"",
+                        &format!("data-scale=\"{svg_scale}\""),
+                    )
+                };
+                let _ = write!(
+                    items,
+                    "<div class=\"geometry\" style=\"{style}\">{svg}</div>"
+                );
+            }
             // Converted to a note holding a table when it loads (CanvasDoc::repair); never drawn.
             CanvasKind::Table { .. } => {}
             CanvasKind::Equation { source, size } => {
@@ -427,6 +513,19 @@ fn canvas_html(page: &Page, library: &Library, print: bool) -> String {
                 );
             }
         }
+    }
+
+    for item in page.canvas.preserved_items() {
+        let left = item.x - min_x;
+        let top = item.y - min_y;
+        let label = util::html_escape(&t!("canvas-preserved-item", kind = item.kind.as_str()));
+        let _ = write!(
+            items,
+            "<div class=\"preserved\" data-kind=\"{}\" style=\"left:{left:.2}px;top:{top:.2}px;width:{:.2}px;height:{:.2}px;\"><span>{label}</span></div>",
+            util::html_escape(&item.kind),
+            item.width,
+            item.height
+        );
     }
 
     let mut ink = String::new();
@@ -472,18 +571,193 @@ fn canvas_html(page: &Page, library: &Library, print: bool) -> String {
     };
 
     let (fill, lines) = page_background_css(page, min_x, min_y);
+    (format!("{header}{items}{ink}"), fill, lines)
+}
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PageScaleMode {
+    Fit,
+    Actual,
+    Scaled(f32),
+}
+
+fn canvas_html(page: &Page, library: &Library, print: bool) -> String {
+    canvas_html_inner(page, library, print, PageScaleMode::Fit, "", None, "fit")
+}
+
+fn canvas_html_inner(
+    page: &Page,
+    library: &Library,
+    print: bool,
+    page_scale: PageScaleMode,
+    print_attrs: &str,
+    scale_label: Option<&str>,
+    svg_scale: &str,
+) -> String {
+    let (min_x, min_y, width, height) = page_layout(page);
+    // The page is laid out at its own size inside `.sheet-inner`, which one CSS transform
+    // shrinks to fit the sheet: item boxes, ink and text all scale together, exactly once.
+    // A printout is read page after page: it keeps the sheet's width and runs on over
+    // as many printed sheets as it needs, instead of shrinking to fit one.
+    let printout = page
+        .canvas
+        .items
+        .iter()
+        .any(|item| item.kind.printout().is_some());
+    let scale = match page_scale {
+        PageScaleMode::Actual => 1.0,
+        PageScaleMode::Scaled(factor) => factor.clamp(0.05, 10.0),
+        PageScaleMode::Fit if printout => (1080.0 / width).clamp(0.15, 1.0),
+        PageScaleMode::Fit => (1080.0 / width).min(720.0 / height).clamp(0.15, 1.0),
+    };
+    let scaled_width = width * scale;
+    let scaled_height = height * scale;
+    let (content, fill, lines) =
+        page_inner_html(page, library, print, min_x, min_y, width, height, svg_scale);
     let script = if print {
         "<script>addEventListener('load',()=>setTimeout(()=>print(),450));</script>"
     } else {
         ""
     };
     let lang = crate::i18n::lang().code();
+    let scale_style = match page_scale {
+        PageScaleMode::Actual => String::new(),
+        PageScaleMode::Fit | PageScaleMode::Scaled(_) => format!("transform:scale({scale:.4});"),
+    };
+    let label = scale_label.map_or_else(String::new, |label| {
+        format!(
+            "<div class=\"print-scale-label\">{}</div>",
+            util::html_escape(label)
+        )
+    });
     format!(
-        "<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{}</title>{}</head><body><main><div class=\"sheet\" style=\"width:{scaled_width:.2}px;height:{scaled_height:.2}px;{fill}\"><div class=\"sheet-inner\" style=\"width:{width:.2}px;height:{height:.2}px;transform:scale({scale:.4});{lines}\">{header}{items}{ink}</div></div></main>{script}</body></html>",
+        "<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{}</title>{}</head><body><main><div class=\"sheet\"{print_attrs} style=\"width:{scaled_width:.2}px;height:{scaled_height:.2}px;{fill}\"><div class=\"sheet-inner\" style=\"width:{width:.2}px;height:{height:.2}px;{scale_style}{lines}\">{content}</div>{label}</div></main>{script}</body></html>",
         util::html_escape(&display_title(&page.title)),
         print_css(),
     )
+}
+
+fn tile_count(size_px: f32, printable_px: f32, overlap_px: f32) -> usize {
+    if size_px <= printable_px + 0.01 {
+        1
+    } else {
+        (((size_px - printable_px) / (printable_px - overlap_px).max(1.0)).ceil() as usize) + 1
+    }
+}
+
+fn page_needs_tiling(page: &Page) -> bool {
+    let (_, _, width, height) = page_layout(page);
+    width > PRINTABLE_WIDTH_MM * CSS_PX_PER_MM + 0.01
+        || height > PRINTABLE_HEIGHT_MM * CSS_PX_PER_MM + 0.01
+}
+
+fn canvas_tiled_html(page: &Page, library: &Library) -> String {
+    let (min_x, min_y, width, height) = page_layout(page);
+    let printable_w = PRINTABLE_WIDTH_MM * CSS_PX_PER_MM;
+    let printable_h = PRINTABLE_HEIGHT_MM * CSS_PX_PER_MM;
+    let overlap = TILE_OVERLAP_MM * CSS_PX_PER_MM;
+    let cols = tile_count(width, printable_w, overlap);
+    let rows = tile_count(height, printable_h, overlap);
+    let stride_x = (printable_w - overlap).max(1.0);
+    let stride_y = (printable_h - overlap).max(1.0);
+    let (content, fill, lines) =
+        page_inner_html(page, library, true, min_x, min_y, width, height, "actual");
+    let mut sheets = String::new();
+    let total = cols * rows;
+    for row in 0..rows {
+        for col in 0..cols {
+            let offset_x = col as f32 * stride_x;
+            let offset_y = row as f32 * stride_y;
+            let label = t!(
+                "print-tile-label",
+                column = col + 1,
+                columns = cols,
+                row = row + 1,
+                rows = rows
+            );
+            let _ = write!(
+                sheets,
+                "<section class=\"tile-sheet\" data-print-scale=\"actual\" data-print-choice=\"tile\" data-print-tiled=\"true\" data-print-tile-col=\"{}\" data-print-tile-row=\"{}\" data-print-tile-count=\"{total}\" data-print-overlap-mm=\"{TILE_OVERLAP_MM:.0}\" style=\"width:{PRINTABLE_WIDTH_MM:.0}mm;height:{PRINTABLE_HEIGHT_MM:.0}mm;{fill}\"><div class=\"sheet-inner\" style=\"width:{width:.2}px;height:{height:.2}px;transform:translate(-{offset_x:.2}px,-{offset_y:.2}px);{lines}\">{content}</div><span class=\"tile-label\">{}</span></section>",
+                col + 1,
+                row + 1,
+                util::html_escape(&label)
+            );
+        }
+    }
+    let script = "<script>addEventListener('load',()=>setTimeout(()=>print(),450));</script>";
+    let lang = crate::i18n::lang().code();
+    format!(
+        "<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{}</title>{}</head><body><main class=\"tiled\">{sheets}</main>{script}</body></html>",
+        util::html_escape(&display_title(&page.title)),
+        print_css(),
+    )
+}
+
+pub fn canvas_print_html_with_scale(
+    page: &Page,
+    library: &Library,
+    choice: GeometryPrintScale,
+) -> String {
+    let fixed = page_has_fixed_geometry(page);
+    let geometry = page_has_geometry(page);
+    match choice {
+        GeometryPrintScale::ActualSize if fixed => {
+            if page_needs_tiling(page) {
+                canvas_tiled_html(page, library)
+            } else {
+                canvas_true_scale_html(page, library)
+            }
+        }
+        GeometryPrintScale::TileAtActualSize if fixed => canvas_tiled_html(page, library),
+        GeometryPrintScale::FitToPage => canvas_html_inner(
+            page,
+            library,
+            true,
+            PageScaleMode::Fit,
+            if geometry {
+                " data-print-scale=\"fit\" data-print-not-to-scale=\"true\" data-print-choice=\"fit\""
+            } else {
+                ""
+            },
+            geometry
+                .then(|| t!("print-not-to-scale").into_owned())
+                .as_deref(),
+            "fit",
+        ),
+        GeometryPrintScale::Scale(factor) if fixed => {
+            let factor = factor.clamp(0.05, 10.0);
+            let percent = (factor * 100.0).round() as i32;
+            let attrs = format!(
+                " data-print-scale=\"scaled\" data-print-scale-factor=\"{factor:.4}\" data-print-not-to-scale=\"true\" data-print-choice=\"{}\"",
+                choice.code()
+            );
+            let label = t!("print-scale-label", percent = percent).into_owned();
+            canvas_html_inner(
+                page,
+                library,
+                true,
+                PageScaleMode::Scaled(factor),
+                &attrs,
+                Some(&label),
+                "scaled",
+            )
+        }
+        _ => canvas_html_inner(
+            page,
+            library,
+            true,
+            PageScaleMode::Fit,
+            if geometry {
+                " data-print-scale=\"fit\" data-print-not-to-scale=\"true\" data-print-choice=\"fit\""
+            } else {
+                ""
+            },
+            geometry
+                .then(|| t!("print-not-to-scale").into_owned())
+                .as_deref(),
+            "fit",
+        ),
+    }
 }
 
 /// The date and time under an exported title, as the page header shows them.
@@ -757,6 +1031,9 @@ mark.on-dark { color: #fff; }
 .milestone-note { position: absolute; left: 3px; right: 3px; top: 14px; font-size: 10px; color: #616161; }
 .equation { position: absolute; display: flex; align-items: center; justify-content: center; color: #242424; }
 .equation math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", serif; }
+.geometry { position: absolute; overflow: hidden; }
+.geometry svg { display: block; width: 100%; height: 100%; }
+.preserved { position: absolute; box-sizing: border-box; border: 1px dashed #c45a17; border-radius: 4px; background: rgba(255, 240, 220, 0.55); display: flex; align-items: center; justify-content: center; padding: 6px; font: 12px "Segoe UI", Selawik, Carlito, Calibri, sans-serif; color: #9a4a12; text-align: center; overflow: hidden; }
 .attachment { position: absolute; display: flex; align-items: center; gap: 10px; padding: 0 14px; border: 1px solid #e6e6e6; border-radius: 4px; background: #fff; color: #242424; text-decoration: none; font: 13px "Segoe UI", Selawik, Carlito, Calibri, sans-serif; overflow: hidden; }
 .attachment .file-icon { font-size: 18px; }
 .attachment .file-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -764,7 +1041,12 @@ mark.on-dark { color: #fff; }
 .audio { position: absolute; display: flex; align-items: center; padding: 0 12px; border: 1px solid #e6e6e6; border-radius: 4px; background: #fff; font: 13px "Segoe UI", Selawik, Carlito, Calibri, sans-serif; color: #242424; }
 .audio audio { width: 100%; }
 .ink { position: absolute; left: 0; top: 0; pointer-events: none; }
-@media print { body { background: white; } main { padding: 0; } }
+.print-scale-label { margin: 6px 0 0; font: 11px "Segoe UI", Selawik, Carlito, Calibri, sans-serif; color: #616161; }
+main.tiled { max-width: none; padding: 0; background: transparent; }
+.tile-sheet { position: relative; overflow: hidden; break-after: page; margin: 0 auto 16px; background: #fff; }
+.tile-sheet:last-child { break-after: auto; }
+.tile-label { position: absolute; left: 4mm; top: 2mm; z-index: 10; font: 10px "Segoe UI", Selawik, Carlito, Calibri, sans-serif; color: #616161; background: rgba(255,255,255,0.8); padding: 1px 4px; }
+@media print { body { background: white; } main { padding: 0; } .print-scale-label { display: block; } .tile-sheet { margin: 0; } }
 </style>"#,
     )
 }
@@ -1521,6 +1803,179 @@ mod tests {
         assert!(html.contains("alt=\"Answer key\""), "{html}");
         assert!(!html.contains("alt=\"Printout page 3\""), "{html}");
         assert_eq!(html.matches("class=\"picture printout\"").count(), 3);
+    }
+
+    #[test]
+    fn geometry_print_is_actual_size_with_vector_labels_and_fit_graphs_are_marked() {
+        let (lib, mut page) = sample_page();
+        page.canvas = crate::model::CanvasDoc::default();
+        page.title_hidden = true;
+        let mut construction = folio_geometry::Construction::new();
+        construction.input("A = (0, 0)", false).unwrap();
+        construction.input("B = (5, 0)", false).unwrap();
+        construction.input("s = Segment(A, B)", false).unwrap();
+        page.canvas.add(CanvasItem::new(
+            CanvasKind::Geometry {
+                construction: std::sync::Arc::new(construction.clone()),
+            },
+            40.0,
+            80.0,
+            400.0,
+            300.0,
+        ));
+        let html = canvas_print_html(&page, &lib);
+        assert!(html.contains("data-print-scale=\"actual\""), "{html}");
+        assert!(
+            !html.contains("transform:scale("),
+            "actual size is not shrunk: {html}"
+        );
+        assert!(html.contains("data-scale=\"actual\""), "{html}");
+        assert!(html.contains("data-px-per-cm=\"37.795\""), "{html}");
+        assert!(
+            html.contains("width=\"10.583333cm\""),
+            "400 px is 400/(96/2.54) cm: {html}"
+        );
+        assert!(
+            html.contains("data-label=\"A\""),
+            "labels are outlined vector paths: {html}"
+        );
+        assert!(!html.contains("<text"), "no browser-fallback text: {html}");
+        let svg = construction.to_svg(400.0, 300.0, false);
+        assert_eq!(svg, construction.to_svg(400.0, 300.0, false));
+        let mut graph = folio_geometry::Construction::graph();
+        graph.input("f(x) = x^2", false).unwrap();
+        page.canvas.items[0].kind = CanvasKind::Geometry {
+            construction: std::sync::Arc::new(graph),
+        };
+        let fit = canvas_print_html(&page, &lib);
+        assert!(fit.contains("data-scale=\"fit\""), "{fit}");
+        assert!(!fit.contains("data-print-scale=\"actual\""), "{fit}");
+        assert!(
+            fit.contains("transform:scale("),
+            "fit graph uses the page fit transform: {fit}"
+        );
+    }
+
+    #[test]
+    fn geometry_print_scale_options_cover_tiling_fit_and_explicit_scaling() {
+        let (lib, mut page) = sample_page();
+        page.title_hidden = true;
+        let mut construction = folio_geometry::Construction::new();
+        construction.input("A = (0, 0)", false).unwrap();
+        construction.input("B = (5, 0)", false).unwrap();
+        construction.input("s = Segment(A, B)", false).unwrap();
+        page.canvas = crate::model::CanvasDoc::default();
+        page.canvas.add(CanvasItem::new(
+            CanvasKind::Geometry {
+                construction: std::sync::Arc::new(construction),
+            },
+            40.0,
+            80.0,
+            400.0,
+            300.0,
+        ));
+        let fit = canvas_print_html_with_scale(&page, &lib, GeometryPrintScale::FitToPage);
+        assert!(fit.contains("data-print-scale=\"fit\""), "{fit}");
+        assert!(fit.contains("data-print-choice=\"fit\""), "{fit}");
+        assert!(fit.contains("data-print-not-to-scale=\"true\""), "{fit}");
+        assert!(fit.contains("transform:scale("), "{fit}");
+        assert!(fit.contains("data-scale=\"fit\""), "{fit}");
+        assert!(fit.contains("Not to scale"), "{fit}");
+        assert!(!fit.contains("data-print-scale=\"actual\""), "{fit}");
+
+        let scaled = canvas_print_html_with_scale(&page, &lib, GeometryPrintScale::Scale(0.5));
+        assert!(scaled.contains("data-print-scale=\"scaled\""), "{scaled}");
+        assert!(
+            scaled.contains("data-print-scale-factor=\"0.5000\""),
+            "{scaled}"
+        );
+        assert!(
+            scaled.contains("data-print-not-to-scale=\"true\""),
+            "{scaled}"
+        );
+        assert!(scaled.contains("transform:scale(0.5000)"), "{scaled}");
+        assert!(scaled.contains("data-scale=\"scaled\""), "{scaled}");
+        assert!(scaled.contains("Print scale: 50%"), "{scaled}");
+
+        // A construction larger than the A4 printable area tiles at actual size (or an
+        // explicit scale choice scales it); it is never silently shrunk.
+        page.canvas.items[0].width = 2000.0;
+        page.canvas.items[0].height = 1500.0;
+        let tiled = canvas_print_html_with_scale(&page, &lib, GeometryPrintScale::ActualSize);
+        assert!(tiled.contains("data-print-scale=\"actual\""), "{tiled}");
+        assert!(tiled.contains("data-print-choice=\"tile\""), "{tiled}");
+        assert!(tiled.contains("data-print-tiled=\"true\""), "{tiled}");
+        assert!(tiled.contains("data-print-overlap-mm=\"5\""), "{tiled}");
+        assert!(tiled.contains("width:277mm;height:190mm"), "{tiled}");
+        let sheets = tiled.matches("class=\"tile-sheet\"").count();
+        assert!(sheets >= 4, "large page tiles across sheets: {sheets}");
+        assert!(
+            tiled.contains(&format!("data-print-tile-count=\"{sheets}\"")),
+            "{tiled}"
+        );
+        assert!(tiled.contains("Tile 1 of "), "tile labels: {tiled}");
+        assert!(!tiled.contains("transform:scale("), "no shrinking: {tiled}");
+        assert!(page_needs_tiling(&page));
+        assert!(!page_needs_tiling(&{
+            let mut small = page.clone();
+            small.canvas.items[0].width = 400.0;
+            small.canvas.items[0].height = 300.0;
+            small
+        }));
+        let explicit_tile =
+            canvas_print_html_with_scale(&page, &lib, GeometryPrintScale::TileAtActualSize);
+        assert!(explicit_tile.contains("data-print-tiled=\"true\""));
+        let explicit_scaled =
+            canvas_print_html_with_scale(&page, &lib, GeometryPrintScale::Scale(0.25));
+        assert!(explicit_scaled.contains("data-print-scale=\"scaled\""));
+        assert!(!explicit_scaled.contains("data-print-tiled=\"true\""));
+    }
+
+    #[cfg(feature = "geometry-probe")]
+    #[test]
+    fn plain_pages_report_zero_geometry_probe_counters_and_geometry_is_counted() {
+        let (lib, page) = sample_page();
+        folio_geometry::probe::reset();
+        let _ = page.plain_text();
+        let _ = page.word_count();
+        let _ = page.canvas.geometry_summary();
+        let json = page.canvas.to_json();
+        let (_canvas, _) = crate::model::CanvasDoc::from_json_lossy(&json);
+        let _ = canvas_export_html(&page, &lib);
+        let _ = canvas_print_html_with_scale(&page, &lib, GeometryPrintScale::FitToPage);
+        assert_eq!(
+            folio_geometry::probe::snapshot(),
+            folio_geometry::probe::ProbeSnapshot::default(),
+            "a page with no construction does no geometry work"
+        );
+
+        let mut construction = folio_geometry::Construction::new();
+        construction.input("A = (0, 0)", false).unwrap();
+        construction.input("B = (3, 0)", false).unwrap();
+        construction.input("s = Segment(A, B)", false).unwrap();
+        let _ = construction.evaluate();
+        let _ = construction.display_list(400.0, 300.0, false);
+        let counted = folio_geometry::probe::snapshot();
+        assert!(counted.evaluations > 0, "{counted:?}");
+        assert!(
+            counted.evaluations > 0 && counted.display_list_builds > 0,
+            "{counted:?}"
+        );
+        assert!(counted.objects_computed > 0, "{counted:?}");
+    }
+
+    #[test]
+    fn preserved_items_show_a_placeholder_and_keep_their_raw_json() {
+        let (lib, mut page) = sample_page();
+        let future = r#"{"id":42,"x":10,"y":20,"width":120,"height":80,"kind":{"type":"marquee","payload":[1,2]}}"#;
+        let json = format!(r#"{{"items":[{future}]}}"#);
+        page.canvas = crate::model::CanvasDoc::from_json_lossy(&json).0;
+        let html = canvas_export_html(&page, &lib);
+        assert!(html.contains("class=\"preserved\""), "{html}");
+        assert!(html.contains("data-kind=\"marquee\""), "{html}");
+        assert!(html.contains("Unsupported marquee item"), "{html}");
+        let stored = page.canvas.to_json();
+        assert!(stored.contains("\"payload\":[1,2]"), "{stored}");
     }
 
     #[test]

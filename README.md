@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A local-first notebook for Linux, Windows and macOS.</strong><br>
-  Notebooks, sections and pages; freeform pages with note containers, outlines, tags, tables, equations, ink and file printouts; English and French. Native Rust and <a href="https://github.com/emilk/egui">egui</a>: no Electron, no webview, no account.
+  Notebooks, sections and pages; freeform pages with note containers, outlines, tags, tables, equations, live geometry and function graphs, ink and file printouts; English and French. Native Rust and <a href="https://github.com/emilk/egui">egui</a>: no Electron, no webview, no account.
 </p>
 
 <p align="center">
@@ -50,7 +50,16 @@ The groups follow the familiar desktop-notebook ribbon, so each command stays wh
 - **Pictures** from a file, a drop or a paste, inside a note or floating on the page, with a Picture tab: rotate, flip, Alt Text, Set Picture as Background and Restore Original Size.
 - **Link** (`Ctrl+K`) to web pages, e-mail addresses, files, pages and sections; typed web addresses link themselves, and `Ctrl+click` opens a link.
 - **Record Audio** while you type; **Date**, **Time** and **Date & Time** stamps; **Page Templates** (Blank, Lecture notes, To-do list, Meeting notes); **Equation** (`Alt+=`), typed in a linear form or in LaTeX and drawn built up; **Symbol**, a grid of 48 symbols.
+- **Geometry** and **Graph**: a live construction beside your notes, edited from its own tool drawer, with points, lines, circles, measures, transformations, sliders and loci; function graphs add axes, grids, tables, trace, intersections, extrema, tangents and shaded integrals. Constructions use a fixed 1 unit = 1 cm scale by default, graphs may fit the frame, and both are written through the same input line (`A = (0, 0)`, `s = Segment(A, B)`, `f(x) = x^2`).
 - **Insert Space**, and Folio's own **Frise**: a timeline of dated milestones.
+
+**Geometry**
+
+- **A construction is an ordinary page object**, beside notes and ink: move and resize its frame, copy, delete, undo and restore it with page versions. Its view is fixed scale (one world unit is one centimetre) or fit, shown in the drawer; graphs default to fit with axes and grid.
+- **The Geometry drawer** lives beside the page, independent of the Versions, Spelling and Search panes, and becomes a rail with flyouts in a narrow window. Full Page View shows it as an overlay while a construction is edited. `Esc` steps out of the active object or tool, then the construction, then the page.
+- **Tools:** Points, point on path, midpoint, intersection with stored deterministic branches; segments, lines, rays, perpendiculars, parallels, perpendicular bisectors, angle bisectors, polygons and tangents; circles, arcs and sectors; distances, lengths, areas, angles, slopes and sliders; reflection, translation, rotation and dilation; loci; function and inequality graphs, extrema, function tangents, integrals and trace. Every construction also has an input-line command, with the interface language's decimal comma.
+- **Properties and accessibility:** labels, colours, solid/dashed/dotted/dash-dot patterns, widths, tick and angle marks, visibility; each object has an accessible node with its name, role, state and displayed value. Free points move with the arrow keys, tools and object-list actions have shortcuts, and snap targets use generous screen-space hit areas.
+- **Printing and vector export:** screen and print/export share one display list. SVG embeds the label outlines so text placement is identical in every browser, PNG export is available from the drawer, and printing a fixed-scale construction uses an unscaled actual-size path so a five-centimetre segment prints as five centimetres.
 
 **Draw**
 
@@ -93,8 +102,8 @@ The groups follow the familiar desktop-notebook ribbon, so each command stays wh
 
 **Export and print**
 
-- **Print** (File › Print, or `Ctrl+P`) opens a print-ready copy of the page in your web browser, which prints it or saves it as a PDF.
-- **Export** (File › Export, or Export… on a section's menu) saves a page as a web page, or a section or a notebook as a folder of pages with an index. Pictures, small attached files, recordings, tables, equations (as MathML) and printouts go with them.
+- **Print** (File › Print, or `Ctrl+P`) opens a print-ready copy of the page in your web browser, which prints it or saves it as a PDF. Pages with fixed-scale geometry use an actual-size, A4 landscape path that does not shrink the segment lengths; graphs fitted to their frame are marked as not to scale.
+- **Export** (File › Export, or Export… on a section's menu) saves a page as a web page, or a section or a notebook as a folder of pages with an index. Pictures, small attached files, recordings, tables, equations (as MathML), vector geometry and printouts go with them.
 - **Back up** (File › Info, or File › Options › Save & Backup) copies the library and its pictures and files to a place you pick.
 
 **Languages**
@@ -258,11 +267,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 ```
 
-Folio is a Cargo workspace: the app is the root binary crate and `crates/folio-expr` holds
-the shared numeric-expression evaluator. A filtered binary run is `cargo test --bin folio
-<filter>`; the expression tests are `cargo test -p folio-expr`.
+Folio is a Cargo workspace: the app is the root binary crate, `crates/folio-expr` holds
+the shared numeric-expression evaluator and `crates/folio-geometry` holds the geometry
+and graph engine. A filtered binary run is `cargo test --bin folio <filter>`; crate
+tests are `cargo test -p folio-expr` and `cargo test -p folio-geometry`.
 
-The UI tests in `src/ui_tests.rs` drive the real app with `egui_kittest`, by pointer and keyboard: typing anywhere and formatting from the ribbon and the keys; note containers (the grab bar, widening as you type, merging with Shift+drag, empty notes going away); outlines (Tab and the Alt+Shift keys, paragraph handles that select, fold and move, levels and styles); selection (Shift+click, a drag on empty paper, the lasso, Ctrl+A, nudges); tables (Tab, Enter, Alt+Enter, the Table tab, column borders, copying cells); pictures (rotating, flipping, alt text, backgrounds, resizing); paste options, pasting from other apps and the Format Painter; pens, erasers, Ink to Shape, shapes, Lock Drawing Mode, Arrange and Rotate; links, tags and Find Tags (on AZERTY too), find on page, search scopes and spelling; pages, subpages, sorting, section groups, Move or Copy and merging sections; page versions, Recent Edits and the Recycle Bin; file cards, PDF printouts (dropped, inserted, locked by a password, restored to size, copied as text), audio recordings, equations, symbols, page templates, time stamps and Insert Space; the ribbon at every window width, the Simplified ribbon, tabs only and the contextual tabs; the navigation pane, Horizontal Tabs, Full Page View, the page's title and date pickers, rule lines, page colour, Switch Background and scrolling; Backstage, Options and Help; notebook import; and the French interface, which must fit and switch live. Tests start the app in English (`Ui::start`, or `Ui::start_in(Lang::Fr)` for French) on a fresh sample library in a temporary folder.
+The UI tests in `src/ui_tests.rs` drive the real app with `egui_kittest`, by pointer and keyboard: typing anywhere and formatting from the ribbon and the keys; note containers (the grab bar, widening as you type, merging with Shift+drag, empty notes going away); outlines (Tab and the Alt+Shift keys, paragraph handles that select, fold and move, levels and styles); selection (Shift+click, a drag on empty paper, the lasso, Ctrl+A, nudges); tables (Tab, Enter, Alt+Enter, the Table tab, column borders, copying cells); pictures (rotating, flipping, alt text, backgrounds, resizing); paste options, pasting from other apps and the Format Painter; pens, erasers, Ink to Shape, shapes, Lock Drawing Mode, Arrange and Rotate; links, tags and Find Tags (on AZERTY too), find on page, search scopes and spelling; pages, subpages, sorting, section groups, Move or Copy and merging sections; page versions, Recent Edits and the Recycle Bin; live geometry beside notes, drawer visibility, input-line undo, Full Page View overlay, ink over constructions and accessibility nodes; file cards, PDF printouts (dropped, inserted, locked by a password, restored to size, copied as text), audio recordings, equations, symbols, page templates, time stamps and Insert Space; the ribbon at every window width, the Simplified ribbon, tabs only and the contextual tabs; the navigation pane, Horizontal Tabs, Full Page View, the page's title and date pickers, rule lines, page colour, Switch Background and scrolling; Backstage, Options and Help; notebook import; and the French interface, which must fit and switch live. Tests start the app in English (`Ui::start`, or `Ui::start_in(Lang::Fr)` for French) on a fresh sample library in a temporary folder.
 
 Set `FOLIO_SHOTS=/some/folder` to save a screenshot at each step of a UI test.
 
@@ -359,10 +369,12 @@ The data folder also holds `open/`, copies of attached files opened in other app
 | --- | --- | --- |
 | App shell | `src/app.rs` | Window layout, navigation pane and page list, Backstage, Options, dialogs, panes, search, autosave, commands |
 | Ribbon | `src/ribbon.rs` | The Classic and Simplified ribbons: tabs, groups, controls and menus, scaled to the window in the current language |
-| Canvas | `src/canvas.rs`, `src/find.rs` | The page: title and date, note containers, ink, shapes, pictures, file cards, recordings, frises, printouts, selection; find on page |
+| Canvas | `src/canvas.rs`, `src/find.rs` | The page: title and date, note containers, ink, shapes, pictures, file cards, recordings, frises, printouts, geometry items, selection; find on page |
+| Geometry | `src/geometry.rs`, `crates/folio-geometry/` | Construction graph, deterministic intersections, measurements, transformations, graphs and analysis, shared display list, SVG/PNG, snap/hit testing; drawer, tools, editing precedence and accessible nodes |
+| Expressions | `crates/folio-expr/` | Numeric-expression tokenizer, parser and evaluator shared by inline note answers and geometry input |
 | Editor | `src/editor.rs`, `src/table.rs`, `src/paste.rs`, `src/clipboard.rs` | Text in note containers: outlines, styles, lists, tags, table blocks, undo, keyboard editing; paste options and rich paste from other apps |
 | Document | `src/model.rs` | Pages, canvas items, blocks, inline styles, page style, serialisation |
-| Data | `src/db.rs`, `src/outline.rs`, `src/seed.rs`, `src/seed/fr.rs`, `src/templates.rs` | SQLite schema and queries, page versions, Recycle Bin, backup; page order and subpages; the sample library in English and French; page templates |
+| Data | `src/db.rs`, `src/outline.rs`, `src/seed.rs`, `src/seed/fr.rs`, `src/templates.rs` | SQLite schema and queries, page versions (including geometry-only summaries), Recycle Bin, backup; page order and subpages; the sample library in English and French; page templates |
 | Printouts | `src/pdf.rs` | PDF pages drawn to pictures with hayro, their text, passwords |
 | Notebook import | `src/import_notebook.rs` | Reads `.onepkg` packages, notebook folders and `.one` sections on a worker thread into a plan that `db.rs` writes in one transaction |
 | Pictures | `src/images.rs` | Decoding pictures upright, texture sizes and the texture cache |
@@ -386,7 +398,7 @@ Folio is an alpha, and some features are out of its reach or not built yet:
 
 - No cloud account, sync, sharing or co-authoring: notes stay on this computer.
 - No AI assistant or online services: no web lookup, translation, online pictures or video, stickers or live components.
-- No external integrations: no task sync, e-mailed pages, meeting details, embedded spreadsheets or diagrams, or linked notes.
+- No external integrations: no task sync, e-mailed pages, meeting details, embedded spreadsheets or external diagram services, or linked notes.
 - No handwriting, maths or text recognition (OCR), and no dictation or transcription.
 - Printouts are for PDFs only; other documents are attached as files. Folio exports web pages, not `.one`, `.onepkg` or office-document files (PDF goes through the browser's print).
 - One window and one library: no New Window, docked window or separate Quick Note window, no Open Notebook, and no section passwords.

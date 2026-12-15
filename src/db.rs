@@ -1509,16 +1509,22 @@ impl Library {
     /// The page's kept versions, newest first.
     pub fn page_versions(&self, page_id: &str) -> DbResult<Vec<PageVersion>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, plain_text, word_count, saved_at FROM page_versions
+            "SELECT id, title, plain_text, word_count, saved_at, canvas_json FROM page_versions
              WHERE page_id = ? ORDER BY saved_at DESC, id DESC",
         )?;
         let rows = stmt.query_map([page_id], |row| {
+            let canvas_json: String = row.get(5)?;
+            let summary = CanvasDoc::from_json_lossy(&canvas_json)
+                .0
+                .geometry_summary()
+                .unwrap_or_default();
             Ok(PageVersion {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 plain_text: row.get(2)?,
                 word_count: row.get(3)?,
                 saved_at: row.get(4)?,
+                summary,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -5666,6 +5672,104 @@ mod tests {
             dir.path().join("import-2023/photos").is_dir(),
             "a folder Folio did not make is left alone"
         );
+    }
+    #[test]
+    fn geometry_only_versions_have_readable_summaries_and_restore() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.create_notebook("Test", "#745cf5").unwrap();
+        lib.set_version_interval_ms(0);
+        let section = first_section(&lib);
+        let mut page = lib.create_canvas_page(&section, "").unwrap();
+        let mut construction = folio_geometry::Construction::new();
+        construction.input("A = (0, 0)", false).unwrap();
+        construction.input("B = (5, 0)", false).unwrap();
+        construction.input("s = Segment(A, B)", false).unwrap();
+        page.canvas = CanvasDoc::default();
+        page.canvas.add(CanvasItem::new(
+            CanvasKind::Geometry {
+                construction: std::sync::Arc::new(construction),
+            },
+            40.0,
+            120.0,
+            400.0,
+            300.0,
+        ));
+        lib.save_page(&page).unwrap();
+        if let CanvasKind::Geometry { construction } = &mut page.canvas.items[0].kind {
+            std::sync::Arc::make_mut(construction)
+                .input("c = Circle(A, 2)", false)
+                .unwrap();
+        }
+        lib.save_page(&page).unwrap();
+        let versions = lib.page_versions(&page.id).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert!(
+            !versions[0].summary.is_empty(),
+            "geometry-only versions are described"
+        );
+        assert!(
+            versions[0].summary.contains("segment"),
+            "{}",
+            versions[0].summary
+        );
+        lib.restore_version(&page.id, versions[0].id).unwrap();
+        let restored = lib.get_page(&page.id).unwrap().unwrap();
+        if let CanvasKind::Geometry { construction } = &restored.canvas.items[0].kind {
+            assert_eq!(construction.objects.len(), 3);
+            assert_eq!(
+                construction
+                    .evaluate()
+                    .objects
+                    .iter()
+                    .filter(|o| o.state.is_valid())
+                    .count(),
+                3
+            );
+        } else {
+            panic!("geometry item restored");
+        }
+        let stored = lib.stored_canvas_json(&page.id).unwrap();
+        assert!(stored.contains("\"type\":\"geometry\""));
+    }
+
+    #[test]
+    fn future_objects_inside_constructions_survive_save_and_edit() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.create_notebook("Test", "#745cf5").unwrap();
+        lib.set_version_interval_ms(0);
+        let section = first_section(&lib);
+        let json = r#"{"items":[{"id":50,"x":40,"y":120,"width":400,"height":300,"kind":{"type":"geometry","construction":{"version":1,"objects":[{"id":1,"name":"A","type":"point","x":0,"y":0},{"id":2,"name":"Future","type":"future_object","payload":[1,2,3]}]}}}]}"#;
+        let (canvas, lossy) = CanvasDoc::from_json_lossy(json);
+        assert!(!lossy);
+        let mut page = lib.create_canvas_page(&section, "Geometry future").unwrap();
+        page.canvas = canvas;
+        lib.save_page(&page).unwrap();
+        let mut loaded = lib.get_page(&page.id).unwrap().unwrap();
+        loaded.canvas.add(CanvasItem::new(
+            CanvasKind::Text {
+                doc: crate::model::Document {
+                    blocks: vec![crate::model::Block::paragraph("note beside geometry")],
+                },
+            },
+            40.0,
+            480.0,
+            300.0,
+            80.0,
+        ));
+        lib.save_page(&loaded).unwrap();
+        let stored = lib.stored_canvas_json(&page.id).unwrap();
+        assert!(stored.contains("future_object"), "{stored}");
+        assert!(stored.contains("\"payload\":[1,2,3]"), "{stored}");
+        let versions = lib.page_versions(&page.id).unwrap();
+        let geometry_version = versions
+            .iter()
+            .find(|version| !version.summary.is_empty())
+            .expect("the geometry page version");
+        lib.restore_version(&page.id, geometry_version.id).unwrap();
+        assert!(lib
+            .stored_canvas_json(&page.id)
+            .unwrap()
+            .contains("future_object"));
     }
 }
 

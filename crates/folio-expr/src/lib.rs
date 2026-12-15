@@ -71,13 +71,15 @@ fn tokens(text: &str, decimal_comma: bool) -> Option<Vec<Token>> {
 }
 
 /// A recursive-descent reading of the tokens, worked out as it goes.
-struct Parser {
+struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
+    vars: &'a [(String, f64)],
+    check: bool,
 }
 
-impl Parser {
+impl<'a> Parser<'a> {
     fn eat(&mut self, token: &Token) -> bool {
         let found = self.tokens.get(self.at) == Some(token);
         if found {
@@ -87,7 +89,7 @@ impl Parser {
     }
 
     /// `f` one level deeper: `None` past `MAX_DEPTH`.
-    fn deeper(&mut self, f: impl FnOnce(&mut Parser) -> Option<f64>) -> Option<f64> {
+    fn deeper(&mut self, f: impl FnOnce(&mut Parser<'a>) -> Option<f64>) -> Option<f64> {
         if self.depth >= MAX_DEPTH {
             return None;
         }
@@ -116,13 +118,14 @@ impl Parser {
         let mut value = self.signed()?;
         loop {
             if self.eat(&Token::Op('*')) {
-                value *= self.signed()?;
+                let right = self.signed()?;
+                value = if self.check { 1.0 } else { value * right };
             } else if self.eat(&Token::Op('/')) {
                 let divisor = self.signed()?;
-                if divisor == 0.0 {
+                if divisor == 0.0 && !self.check {
                     return None;
                 }
-                value /= divisor;
+                value = if self.check { 1.0 } else { value / divisor };
             } else {
                 return Some(value);
             }
@@ -156,9 +159,9 @@ impl Parser {
         let mut value = self.atom()?;
         loop {
             if self.eat(&Token::Op('%')) {
-                value /= 100.0;
+                value = if self.check { 1.0 } else { value / 100.0 };
             } else if self.eat(&Token::Op('!')) {
-                value = factorial(value)?;
+                value = if self.check { 1.0 } else { factorial(value)? };
             } else {
                 return Some(value);
             }
@@ -188,6 +191,21 @@ impl Parser {
                         }
                     }
                 }
+                if self.check {
+                    if args.is_empty() {
+                        return Some(1.0);
+                    }
+                    return (function_arity(&name) == Some(args.len())).then_some(1.0);
+                }
+                if args.is_empty() {
+                    if let Some((_, value)) = self
+                        .vars
+                        .iter()
+                        .find(|(variable, _)| variable.eq_ignore_ascii_case(&name))
+                    {
+                        return value.is_finite().then_some(*value);
+                    }
+                }
                 function(&name, &args)
             }
             _ => None,
@@ -200,6 +218,14 @@ impl Parser {
 fn function(name: &str, args: &[f64]) -> Option<f64> {
     let value = match (name, args) {
         ("pi", []) => std::f64::consts::PI,
+        ("e", []) => std::f64::consts::E,
+        ("tau", []) => std::f64::consts::TAU,
+        ("floor", [x]) => x.floor(),
+        ("ceil" | "plafond", [x]) => x.ceil(),
+        ("round" | "arrondi", [x]) => x.round(),
+        ("min", [a, b]) => a.min(*b),
+        ("max", [a, b]) => a.max(*b),
+        ("atan2", [y, x]) => y.atan2(*x),
         ("abs", [x]) => x.abs(),
         ("sqrt" | "racine", [x]) if *x >= 0.0 => x.sqrt(),
         ("sin", [x]) => x.sin(),
@@ -234,6 +260,18 @@ fn function(name: &str, args: &[f64]) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+fn function_arity(name: &str) -> Option<usize> {
+    match name {
+        "pi" | "e" | "tau" => Some(0),
+        "abs" | "sqrt" | "racine" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "deg"
+        | "degres" | "degrés" | "rad" | "radians" | "ln" | "log" | "log10" | "log2" | "sign"
+        | "signe" | "floor" | "ceil" | "plafond" | "round" | "arrondi" => Some(1),
+        "mod" | "atan2" | "min" | "max" => Some(2),
+        "pmt" | "vpm" => Some(3),
+        _ => None,
+    }
+}
+
 /// n! for a whole n from 0 to 170 (171! is past f64).
 fn factorial(value: f64) -> Option<f64> {
     if value < 0.0 || value.fract() != 0.0 || value > 170.0 {
@@ -252,13 +290,62 @@ pub fn evaluate(text: &str, decimal_comma: bool) -> Option<f64> {
     {
         return None;
     }
+    parse_tokens(&tokens, &[])
+}
+
+fn parse_tokens(tokens: &[Token], vars: &[(String, f64)]) -> Option<f64> {
+    let mut parser = Parser {
+        tokens: tokens.to_vec(),
+        at: 0,
+        depth: 0,
+        vars,
+        check: false,
+    };
+    let value = parser.sum()?;
+    (parser.at == parser.tokens.len() && value.is_finite()).then_some(value)
+}
+
+/// The value of `text` with named variables and no requirement that it contain an
+/// operation: constants, lone variables and arithmetic all work. This is the entry point
+/// used by geometry input and function graphs.
+pub fn eval_with_vars(text: &str, decimal_comma: bool, vars: &[(String, f64)]) -> Option<f64> {
+    let tokens = tokens(text, decimal_comma)?;
+    parse_tokens(&tokens, vars)
+}
+
+pub fn syntax_ok(text: &str, decimal_comma: bool) -> bool {
+    let Some(tokens) = tokens(text, decimal_comma) else {
+        return false;
+    };
+    if tokens.is_empty() {
+        return false;
+    }
     let mut parser = Parser {
         tokens,
         at: 0,
         depth: 0,
+        vars: &[],
+        check: true,
     };
-    let value = parser.sum()?;
-    (parser.at == parser.tokens.len() && value.is_finite()).then_some(value)
+    parser.sum().is_some() && parser.at == parser.tokens.len()
+}
+
+/// Names mentioned in an expression, lower-cased as the evaluator reads them, without
+/// duplicates. Function names are included; callers that resolve variables ignore names
+/// they do not define.
+pub fn identifiers(text: &str, decimal_comma: bool) -> Vec<String> {
+    let Some(tokens) = tokens(text, decimal_comma) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for token in tokens {
+        if let Token::Name(name) = token {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 /// The answer to write after the "=" that ends `before` (a paragraph's text up to the
