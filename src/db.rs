@@ -2851,7 +2851,7 @@ fn is_blank_page(title: &str, plain: &str, canvas: &str) -> bool {
         return false;
     }
     let (canvas, _) = CanvasDoc::from_json_lossy(canvas);
-    canvas.items.is_empty() && canvas.ink.is_empty()
+    canvas.items.is_empty() && canvas.ink.is_empty() && canvas.preserved_items().is_empty()
 }
 
 /// Before pages are deleted: keeps attachments that another surviving page still shows
@@ -4082,6 +4082,94 @@ mod tests {
             "a version is deleted once"
         );
         assert_eq!(lib.get_page(&page.id).unwrap().unwrap().title, "Draft 2");
+    }
+
+    #[test]
+    fn unknown_canvas_items_survive_save_edit_and_version_restore() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.create_notebook("Test", "#745cf5").unwrap();
+        lib.set_version_interval_ms(0);
+        let section = first_section(&lib);
+        let future = r#"{"id":900, "x":15.5, "y":25.5, "width":180, "height":90, "z":4, "kind":{"type":"geometry","construction":{"points":[{"id":1,"x":0,"y":0}],"hiddenText":"hiddenfuture"}}}"#;
+        let json = format!(
+            r#"{{"items":[{{"id":1,"x":40,"y":40,"width":300,"height":60,"z":1,"kind":{{"type":"text","doc":{{"blocks":[{{"id":2,"kind":{{"type":"paragraph"}},"text":{{"text":"Known words"}}}}]}}}}}},{future}],"ink":[]}}"#
+        );
+        let mut page = lib.create_canvas_page(&section, "Future page").unwrap();
+        let (canvas, lossy) = CanvasDoc::from_json_lossy(&json);
+        assert!(!lossy);
+        page.canvas = canvas;
+        lib.save_page(&page).unwrap();
+
+        let stored = lib.stored_canvas_json(&page.id).unwrap();
+        assert!(stored.contains(future), "{stored}");
+        let loaded = lib.get_page(&page.id).unwrap().unwrap();
+        assert_eq!(loaded.canvas.items.len(), 1);
+        assert_eq!(loaded.canvas.preserved_items().len(), 1);
+        assert_eq!(loaded.canvas.preserved_items()[0].raw_json(), future);
+        assert_eq!(loaded.plain_text(), "Known words");
+        assert_eq!(loaded.word_count(), 2);
+        assert!(lib.search("hiddenfuture", 10).unwrap().is_empty());
+        assert_eq!(lib.search("Known", 10).unwrap().len(), 1);
+
+        let mut edited = lib.get_page(&page.id).unwrap().unwrap();
+        edited.canvas.add(note("Later words"));
+        lib.save_page(&edited).unwrap();
+        let reloaded = lib.get_page(&page.id).unwrap().unwrap();
+        assert_eq!(reloaded.canvas.items.len(), 2);
+        assert_eq!(reloaded.canvas.preserved_items()[0].raw_json(), future);
+        assert_eq!(reloaded.plain_text(), "Known words\nLater words");
+        assert_eq!(reloaded.word_count(), 4);
+        assert!(lib.stored_canvas_json(&page.id).unwrap().contains(future));
+
+        let mut replaced = reloaded.clone();
+        replaced.canvas = CanvasDoc::default();
+        replaced.canvas.add(note("Replacement"));
+        lib.save_page(&replaced).unwrap();
+        let versions = lib.page_versions(&page.id).unwrap();
+        assert!(!versions.is_empty());
+        lib.restore_version(&page.id, versions[0].id).unwrap();
+        let restored = lib.get_page(&page.id).unwrap().unwrap();
+        assert_eq!(restored.canvas.preserved_items().len(), 1);
+        assert_eq!(restored.canvas.preserved_items()[0].raw_json(), future);
+        assert_eq!(restored.canvas.items.len(), 2);
+        assert!(restored.plain_text().contains("Known words"));
+        assert!(restored.plain_text().contains("Later words"));
+        assert!(lib.stored_canvas_json(&page.id).unwrap().contains(future));
+    }
+
+    #[test]
+    fn page_with_only_an_unknown_item_is_not_blank_for_versioning() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.create_notebook("Test", "#745cf5").unwrap();
+        lib.set_version_interval_ms(0);
+        let future = r#"{"id":901,"x":10,"y":20,"width":100,"height":60,"kind":{"type":"geometry","hiddenText":"not prose"}}"#;
+        let mut page = lib.create_canvas_page(&first_section(&lib), "").unwrap();
+        let (canvas, lossy) = CanvasDoc::from_json_lossy(&format!(r#"{{"items":[{future}]}}"#));
+        assert!(!lossy);
+        page.canvas = canvas;
+        lib.save_page(&page).unwrap();
+        assert!(
+            lib.page_versions(&page.id).unwrap().is_empty(),
+            "the blank page it replaced is not kept"
+        );
+
+        page.title = "Edited".into();
+        lib.save_page(&page).unwrap();
+        let versions = lib.page_versions(&page.id).unwrap();
+        assert_eq!(
+            versions.len(),
+            1,
+            "an unknown item makes the stored page non-blank"
+        );
+        lib.restore_version(&page.id, versions[0].id).unwrap();
+        let restored = lib.get_page(&page.id).unwrap().unwrap();
+        assert_eq!(restored.title, "");
+        assert!(restored.canvas.items.is_empty());
+        assert!(restored.canvas.ink.is_empty());
+        assert_eq!(restored.canvas.preserved_items().len(), 1);
+        assert_eq!(restored.canvas.preserved_items()[0].raw_json(), future);
+        assert_eq!(restored.plain_text(), "");
+        assert_eq!(restored.word_count(), 0);
     }
 
     #[test]

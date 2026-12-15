@@ -1408,6 +1408,7 @@ dependencies = [
  "egui_kittest",
  "fluent-bundle",
  "fluent-syntax",
+ "folio-expr",
  "hayro",
  "image",
  "onenote_parser",
@@ -1426,6 +1427,10 @@ dependencies = [
  "uuid",
  "winresource",
 ]
+
+[[package]]
+name = "folio-expr"
+version = "0.1.0"
 
 [[package]]
 name = "font-types"

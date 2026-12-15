@@ -466,18 +466,50 @@ impl CanvasItem {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// A page item written by a newer Folio: kept as its exact JSON value, untouched by
+/// repair and other editing, until a build that understands it edits the page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreservedCanvasItem {
+    raw: String,
+    pub id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub z: i32,
+    pub kind: String,
+}
+
+impl PreservedCanvasItem {
+    pub fn raw_json(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn rect(&self) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(self.x, self.y),
+            egui::vec2(self.width, self.height),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CanvasDoc {
-    #[serde(default)]
     pub items: Vec<CanvasItem>,
-    #[serde(default)]
     pub ink: Vec<InkStroke>,
+    preserved: Vec<PreservedCanvasItem>,
 }
 
 impl CanvasDoc {
     pub fn add(&mut self, mut item: CanvasItem) -> u64 {
-        let z = self.items.iter().map(|item| item.z).max().unwrap_or(0) + 1;
+        let z = self
+            .items
+            .iter()
+            .map(|item| item.z)
+            .chain(self.preserved.iter().map(|item| item.z))
+            .max()
+            .unwrap_or(0)
+            + 1;
         item.z = z;
         // The page starts at (0, 0): nothing is added above or left of it, and an item
         // keeps room above it for its grab bar.
@@ -486,6 +518,12 @@ impl CanvasDoc {
         let id = item.id;
         self.items.push(item);
         id
+    }
+
+    /// Items written by a newer build, in their original order, with their exact stored
+    /// JSON. They are not part of `items`, so text, search and ordinary editing ignore them.
+    pub fn preserved_items(&self) -> &[PreservedCanvasItem] {
+        &self.preserved
     }
 
     pub fn item(&self, id: u64) -> Option<&CanvasItem> {
@@ -505,22 +543,14 @@ impl CanvasDoc {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
     }
 
-    /// Parses a stored canvas. Items or strokes that cannot be read (for example a kind
-    /// written by a newer build) are skipped instead of discarding the whole page; the
-    /// second value is `true` when anything was skipped.
+    /// Parses a stored canvas. Items of an unknown kind are kept as opaque raw items;
+    /// known items or strokes that are malformed are skipped instead of discarding the whole
+    /// page, and the second value is `true` when anything was skipped.
     pub fn from_json_lossy(json: &str) -> (Self, bool) {
         if json.trim().is_empty() {
             return (Self::default(), false);
         }
-        if let Ok(doc) = serde_json::from_str::<CanvasDoc>(json) {
-            return (doc, false);
-        }
-        let Ok(serde_json::Value::Object(mut value)) = serde_json::from_str(json) else {
-            return (Self::default(), true);
-        };
-        let items = parse_each(value.remove("items"));
-        let ink = parse_each(value.remove("ink"));
-        (Self { items, ink }, true)
+        parse_canvas_json(json).unwrap_or_else(|| (Self::default(), true))
     }
 
     pub fn plain_text(&self) -> String {
@@ -623,9 +653,191 @@ impl CanvasDoc {
                 }
             }
         }
-        let max = self.items.iter().map(|item| item.id).max().unwrap_or(0);
+        let max = self
+            .items
+            .iter()
+            .map(|item| item.id)
+            .chain(self.preserved.iter().map(|item| item.id))
+            .max()
+            .unwrap_or(0);
         seed_block_ids(max.saturating_add(1));
     }
+}
+
+struct CanvasItemsRef<'a> {
+    items: &'a [CanvasItem],
+    preserved: &'a [PreservedCanvasItem],
+}
+
+impl Serialize for CanvasItemsRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.items.len() + self.preserved.len()))?;
+        for item in self.items {
+            seq.serialize_element(item)?;
+        }
+        for item in self.preserved {
+            let raw = serde_json::value::RawValue::from_string(item.raw.clone())
+                .map_err(serde::ser::Error::custom)?;
+            seq.serialize_element(&*raw)?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for CanvasDoc {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(
+            "items",
+            &CanvasItemsRef {
+                items: &self.items,
+                preserved: &self.preserved,
+            },
+        )?;
+        map.serialize_entry("ink", &self.ink)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CanvasDoc {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        match parse_canvas_json(raw.get()) {
+            Some((doc, false)) => Ok(doc),
+            Some((_, true)) => Err(serde::de::Error::custom("damaged canvas item")),
+            None => Err(serde::de::Error::custom("invalid canvas document")),
+        }
+    }
+}
+
+enum ParsedCanvasItem {
+    Known(CanvasItem),
+    Preserved(PreservedCanvasItem),
+    Damaged,
+}
+
+fn is_known_canvas_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text"
+            | "sticky"
+            | "image"
+            | "file"
+            | "audio"
+            | "shape"
+            | "timeline"
+            | "table"
+            | "equation"
+    )
+}
+
+fn json_f32(value: Option<&serde_json::Value>) -> f32 {
+    value
+        .and_then(serde_json::Value::as_f64)
+        .map(|number| number as f32)
+        .filter(|number| number.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn json_i32(value: Option<&serde_json::Value>) -> i32 {
+    value
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|number| i32::try_from(number).ok())
+        .unwrap_or(0)
+}
+
+fn parse_canvas_item(raw: &str) -> ParsedCanvasItem {
+    if let Ok(item) = serde_json::from_str::<CanvasItem>(raw) {
+        return ParsedCanvasItem::Known(item);
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return ParsedCanvasItem::Damaged;
+    };
+    let Some(object) = value.as_object() else {
+        return ParsedCanvasItem::Damaged;
+    };
+    let kind = object
+        .get("kind")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|kind| kind.get("type"))
+        .and_then(serde_json::Value::as_str);
+    let Some(kind) = kind.filter(|kind| !is_known_canvas_kind(kind)) else {
+        return ParsedCanvasItem::Damaged;
+    };
+    ParsedCanvasItem::Preserved(PreservedCanvasItem {
+        raw: raw.to_string(),
+        id: object
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        x: json_f32(object.get("x")),
+        y: json_f32(object.get("y")),
+        width: json_f32(object.get("width")),
+        height: json_f32(object.get("height")),
+        z: json_i32(object.get("z")),
+        kind: kind.to_string(),
+    })
+}
+
+fn parse_canvas_json(json: &str) -> Option<(CanvasDoc, bool)> {
+    #[derive(Deserialize)]
+    struct RawCanvasDoc {
+        #[serde(default)]
+        items: Option<Box<serde_json::value::RawValue>>,
+        #[serde(default)]
+        ink: Option<Box<serde_json::value::RawValue>>,
+    }
+    let root: RawCanvasDoc = serde_json::from_str(json).ok()?;
+    let mut lossy = false;
+    let mut items = Vec::new();
+    let mut preserved = Vec::new();
+    if let Some(raw) = root.items {
+        match serde_json::from_str::<Vec<Box<serde_json::value::RawValue>>>(raw.get()) {
+            Ok(entries) => {
+                for entry in entries {
+                    match parse_canvas_item(entry.get()) {
+                        ParsedCanvasItem::Known(item) => items.push(item),
+                        ParsedCanvasItem::Preserved(item) => preserved.push(item),
+                        ParsedCanvasItem::Damaged => lossy = true,
+                    }
+                }
+            }
+            Err(_) => lossy = true,
+        }
+    }
+    let mut ink = Vec::new();
+    if let Some(raw) = root.ink {
+        match serde_json::from_str::<Vec<Box<serde_json::value::RawValue>>>(raw.get()) {
+            Ok(entries) => {
+                for entry in entries {
+                    match serde_json::from_str::<InkStroke>(entry.get()) {
+                        Ok(stroke) => ink.push(stroke),
+                        Err(_) => lossy = true,
+                    }
+                }
+            }
+            Err(_) => lossy = true,
+        }
+    }
+    Some((
+        CanvasDoc {
+            items,
+            ink,
+            preserved,
+        },
+        lossy,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4076,21 +4288,75 @@ mod tests {
 
     #[test]
     fn unreadable_canvas_items_are_skipped_not_wiped() {
-        let json = r#"{"items":[
-            {"id":1,"x":10,"y":20,"width":200,"height":40,"kind":{"type":"text","doc":{"blocks":[{"id":5,"kind":{"type":"paragraph"},"text":{"text":"keep me"}}]}}},
-            {"id":2,"x":0,"y":0,"width":10,"height":10,"kind":{"type":"hologram"}}
-        ],"ink":[{"points":[[1,2]],"color":[0,0,0],"width":2}]}"#;
-        let (canvas, lossy) = CanvasDoc::from_json_lossy(json);
-        assert!(lossy);
+        let future = r#"{ "id": 2, "x": 0, "y": 0, "width": 10, "height": 10, "z": 9, "kind": { "type": "hologram", "projector": { "colour": "blue", "fan": [1, 2, 3] } } }"#;
+        let json = format!(
+            r#"{{"items":[
+            {{"id":1,"x":10,"y":20,"width":200,"height":40,"kind":{{"type":"text","doc":{{"blocks":[{{"id":5,"kind":{{"type":"paragraph"}},"text":{{"text":"keep me"}}}}]}}}}}},
+            {future}
+        ],"ink":[{{"points":[[1,2]],"color":[0,0,0],"width":2}}]}}"#
+        );
+        let (canvas, lossy) = CanvasDoc::from_json_lossy(&json);
+        assert!(!lossy, "an unknown kind is preserved, not skipped");
         assert_eq!(canvas.items.len(), 1);
+        assert_eq!(canvas.preserved_items().len(), 1);
+        assert_eq!(canvas.preserved_items()[0].raw_json(), future);
+        assert_eq!(canvas.preserved_items()[0].kind, "hologram");
+        assert_eq!(
+            canvas.preserved_items()[0].rect(),
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(10.0, 10.0))
+        );
         assert_eq!(canvas.plain_text(), "keep me");
         assert_eq!(canvas.ink.len(), 1);
+        let serialized = canvas.to_json();
+        assert!(serialized.contains(future), "{serialized}");
+        let (back, lossy) = CanvasDoc::from_json_lossy(&serialized);
+        assert!(!lossy);
+        assert_eq!(back, canvas);
+
+        // A known kind whose data is damaged is still skipped (and reported lossy), while
+        // an unknown kind beside it survives.
+        let damaged = r#"{"items":[{"id":3,"x":1,"y":2,"width":30,"height":30,"kind":{"type":"shape"}},{"id":4,"x":1,"y":2,"width":30,"height":30,"kind":{"type":"marquee","payload":["x"]}}]}"#;
+        let (canvas, lossy) = CanvasDoc::from_json_lossy(damaged);
+        assert!(lossy);
+        assert!(canvas.items.is_empty());
+        assert_eq!(canvas.preserved_items().len(), 1);
+        assert_eq!(canvas.preserved_items()[0].kind, "marquee");
 
         let (doc, lossy) = Document::from_json_lossy(
             r#"{"blocks":[{"kind":{"type":"quote"},"text":{"text":"ok"}},{"kind":{"type":"marquee"}}]}"#,
         );
         assert!(lossy);
         assert_eq!(doc.plain_text(), "ok");
+    }
+
+    #[test]
+    fn future_canvas_item_survives_repair_and_serialization() {
+        let future = r#"{"id":42, "x":12.5, "y":34.5, "width":120, "height":80, "z":7, "kind":{"type":"geometry","construction":{"points":[{"id":1,"x":0,"y":0}]}}}"#;
+        let json = format!(
+            r#"{{"items":[{{"id":5,"x":10,"y":20,"width":200,"height":40,"z":2,"kind":{{"type":"text","doc":{{"blocks":[{{"id":6,"kind":{{"type":"paragraph"}},"text":{{"text":"known words"}}}}]}}}}}},{future}],"ink":[]}}"#
+        );
+        let (mut canvas, lossy) = CanvasDoc::from_json_lossy(&json);
+        assert!(!lossy);
+        assert_eq!(canvas.items.len(), 1);
+        assert_eq!(canvas.preserved_items().len(), 1);
+        assert_eq!(canvas.preserved_items()[0].raw_json(), future);
+        assert_eq!(canvas.plain_text(), "known words");
+        canvas.repair();
+        assert_eq!(canvas.preserved_items()[0].raw_json(), future);
+        let serialized = canvas.to_json();
+        assert!(serialized.contains(future), "{serialized}");
+        let (back, lossy) = CanvasDoc::from_json_lossy(&serialized);
+        assert!(!lossy);
+        assert_eq!(back, canvas);
+        assert_eq!(back.plain_text(), "known words");
+
+        let unknown_only = format!(r#"{{"items":[{future}]}}"#);
+        let (only, lossy) = CanvasDoc::from_json_lossy(&unknown_only);
+        assert!(!lossy);
+        assert!(only.items.is_empty());
+        assert_eq!(only.preserved_items()[0].raw_json(), future);
+        let direct: CanvasDoc = serde_json::from_str(&only.to_json()).unwrap();
+        assert_eq!(direct, only);
     }
 
     #[test]

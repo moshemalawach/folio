@@ -254,11 +254,13 @@ CI runs these on Linux, Windows and macOS:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
 ```
 
-Folio is a binary crate, so a filtered run is `cargo test --bin folio <filter>`.
+Folio is a Cargo workspace: the app is the root binary crate and `crates/folio-expr` holds
+the shared numeric-expression evaluator. A filtered binary run is `cargo test --bin folio
+<filter>`; the expression tests are `cargo test -p folio-expr`.
 
 The UI tests in `src/ui_tests.rs` drive the real app with `egui_kittest`, by pointer and keyboard: typing anywhere and formatting from the ribbon and the keys; note containers (the grab bar, widening as you type, merging with Shift+drag, empty notes going away); outlines (Tab and the Alt+Shift keys, paragraph handles that select, fold and move, levels and styles); selection (Shift+click, a drag on empty paper, the lasso, Ctrl+A, nudges); tables (Tab, Enter, Alt+Enter, the Table tab, column borders, copying cells); pictures (rotating, flipping, alt text, backgrounds, resizing); paste options, pasting from other apps and the Format Painter; pens, erasers, Ink to Shape, shapes, Lock Drawing Mode, Arrange and Rotate; links, tags and Find Tags (on AZERTY too), find on page, search scopes and spelling; pages, subpages, sorting, section groups, Move or Copy and merging sections; page versions, Recent Edits and the Recycle Bin; file cards, PDF printouts (dropped, inserted, locked by a password, restored to size, copied as text), audio recordings, equations, symbols, page templates, time stamps and Insert Space; the ribbon at every window width, the Simplified ribbon, tabs only and the contextual tabs; the navigation pane, Horizontal Tabs, Full Page View, the page's title and date pickers, rule lines, page colour, Switch Background and scrolling; Backstage, Options and Help; notebook import; and the French interface, which must fit and switch live. Tests start the app in English (`Ui::start`, or `Ui::start_in(Lang::Fr)` for French) on a fresh sample library in a temporary folder.
 
